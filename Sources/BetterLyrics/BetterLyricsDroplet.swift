@@ -25,9 +25,11 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
     static let toggleMiniPlayerShortcutID = "toggle-miniplayer"
 
     private static let holdShelfPrefKey = "holdShelfWhilePlaying"
+    private static let lyricFontWeightPrefKey = "lyricFontWeight"
     private static let popOutFloatPrefKey = "popOutAlwaysOnTop"
     static let popOutWasOpenPrefKey = "popout.wasOpen"
     static let popOutFramePrefKey = "popout.frame"
+    private static let droppyThinTimelinePrefKey = "mediaWidgetThinTimeline" as CFString
 
     private static let miniPlayerFloatPrefKey = "miniPlayerAlwaysOnTop"
     private static let miniPlayerScalePrefKey = "miniPlayerScale"
@@ -44,21 +46,27 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
     private var popOutController: PopOutLyricsWindowController?
     private var miniPlayerController: MiniPlayerWindowController?
     private var prefObserver: AnyCancellable?
+    private var hostDefaultsObserver: NSObjectProtocol?
     private let layoutInvalidationSubject = PassthroughSubject<ShelfWidgetID, Never>()
 
     /// Manual per-session shelf pin toggled from the widget header or context menu.
     @Published var isShelfPinned = false
     /// Published mirror of pop-out window visibility for SwiftUI header & Settings buttons.
     @Published public private(set) var isPopOutOpen = false
-    /// Published mirror of Mini Player visibility for Settings & shelf controls.
+    /// Published mirror of Mini Player enabled state for Settings & shelf controls.
     @Published public private(set) var isMiniPlayerOpen = false
     /// True when the paired shelf widget should collapse to near-zero width (no lyrics available).
     @Published public private(set) var isShelfCollapsed = false
+    /// Mirrors Droppy's own "Thinner progress bar" setting (`mediaWidgetThinTimeline`).
+    @Published public private(set) var useThinProgressBar = false
 
     // MARK: - Lifecycle
 
     public func activate(host: DropletHost) throws {
         self.host = host
+        controller.song.lyricFontWeight = lyricFontWeight
+        useThinProgressBar = Self.readDroppyThinTimelinePreference()
+
         let popOut = PopOutLyricsWindowController(droplet: self)
         self.popOutController = popOut
         let miniPlayer = MiniPlayerWindowController(droplet: self)
@@ -66,9 +74,24 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
 
         controller.onDiscreteStateChange = { [weak self] in
             self?.updateShelfCollapseState()
+            self?.miniPlayerController?.handlePlaybackStateChanged()
             self?.objectWillChange.send()
         }
         controller.attach(host: host, owner: self)
+
+        hostDefaultsObserver = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let thin = Self.readDroppyThinTimelinePreference()
+                if self.useThinProgressBar != thin {
+                    self.useThinProgressBar = thin
+                }
+            }
+        }
 
         prefObserver = host.preferences.didChange.sink { [weak self] key in
             guard let self else { return }
@@ -77,6 +100,11 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
                 || key == Self.miniPlayerFramePrefKey
                 || key == Self.miniPlayerWasOpenPrefKey
                 || key == Self.miniPlayerModePrefKey {
+                return
+            }
+            if key == Self.lyricFontWeightPrefKey {
+                self.controller.song.lyricFontWeight = self.lyricFontWeight
+                self.objectWillChange.send()
                 return
             }
             if key == Self.popOutFloatPrefKey {
@@ -141,6 +169,10 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
     public func deactivate() {
         prefObserver?.cancel()
         prefObserver = nil
+        if let hostDefaultsObserver {
+            NotificationCenter.default.removeObserver(hostDefaultsObserver)
+            self.hostDefaultsObserver = nil
+        }
         // Preserve `popout.wasOpen` & `miniplayer.wasOpen` on shutdown so windows restore on relaunch.
         popOutController?.teardownForDeactivate()
         popOutController = nil
@@ -259,6 +291,29 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
     }
 
     // MARK: - Preferences
+
+    private static func readDroppyThinTimelinePreference() -> Bool {
+        guard let raw = CFPreferencesCopyAppValue(droppyThinTimelinePrefKey, kCFPreferencesCurrentApplication) else {
+            return false
+        }
+        return (raw as? NSNumber)?.boolValue ?? false
+    }
+
+    var lyricFontWeight: LyricFontWeightOption {
+        let raw = host?.preferences.value(forKey: Self.lyricFontWeightPrefKey, default: LyricFontWeightOption.semibold.rawValue)
+            ?? LyricFontWeightOption.semibold.rawValue
+        return LyricFontWeightOption(rawValue: raw) ?? .semibold
+    }
+
+    var lyricFontWeightSliderBinding: Binding<Double> {
+        Binding(
+            get: { Double(self.lyricFontWeight.rawValue) },
+            set: { newVal in
+                let raw = max(0, min(LyricFontWeightOption.allCases.count - 1, Int(newVal.rounded())))
+                self.host?.preferences.setValue(raw, forKey: Self.lyricFontWeightPrefKey)
+            }
+        )
+    }
 
     var holdShelfWhilePlaying: Bool {
         host?.preferences.value(forKey: Self.holdShelfPrefKey, default: false) ?? false
@@ -412,6 +467,7 @@ extension BetterLyricsDroplet: SettingsPaneProviding {
     public var settingsSearchEntries: [SettingsSearchEntry] {
         [
             SettingsSearchEntry(title: "Keep shelf open while playing", keywords: ["lyrics", "shelf", "hold", "pin"]),
+            SettingsSearchEntry(title: "Lyric font boldness", keywords: ["lyrics", "font", "bold", "weight", "thickness", "slider"]),
             SettingsSearchEntry(title: "Float pop-out window on top", keywords: ["lyrics", "window", "pop out", "float"]),
             SettingsSearchEntry(title: "Mini player", keywords: ["mini player", "player", "artwork", "controls", "up next", "waveform"]),
             SettingsSearchEntry(title: "Float mini player on top", keywords: ["mini player", "float", "pin", "always on top"]),

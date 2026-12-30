@@ -178,9 +178,10 @@ final class PopOutSpringAnimator: NSObject {
 final class PopOutDragController {
     private static let pipEdgeMargin: CGFloat = 16
     private static let dockEdgeMargin: CGFloat = 10
-    static let stashVisibleWidth: CGFloat = 34
-    static let stashOffscreenBleed: CGFloat = 14
+    static let stashVisibleWidth: CGFloat = 42
+    static let stashOffscreenBleed: CGFloat = 20
     static let stashTabWidth: CGFloat = stashVisibleWidth + stashOffscreenBleed
+    static let stashTabHeight: CGFloat = 112
 
     private weak var window: NSWindow?
     private let presentation: PopOutPresentationState
@@ -299,7 +300,7 @@ final class PopOutDragController {
 
         // Check whether the user dragged or flicked the window past an outer screen edge to stash it.
         if let stashEdge = detectStashEdge(for: currentFrame, velocity: releaseVelocity, holdFree: holdFree, on: win) {
-            stash(window: win, to: stashEdge)
+            stash(window: win, to: stashEdge, velocity: releaseVelocity)
             return
         }
 
@@ -428,15 +429,15 @@ final class PopOutDragController {
         springAnimator.animate(
             window: win,
             to: targetFrame,
-            response: 0.54,
-            dampingRatio: 0.97,
+            response: 0.42,
+            dampingRatio: 0.90,
             onComplete: { [weak self] in
                 self?.onPersistFrame(targetFrame)
             }
         )
     }
 
-    private func stash(window win: NSWindow, to edge: PopOutStashEdge) {
+    private func stash(window win: NSWindow, to edge: PopOutStashEdge, velocity: CGPoint = .zero) {
         let currentFrame = win.frame
         guard let screen = screenFor(frame: currentFrame, fallbackWindow: win) else { return }
 
@@ -451,7 +452,7 @@ final class PopOutDragController {
         onPersistFrame(savedRect)
 
         let tabW = Self.stashTabWidth
-        let tabH = min(max(64, currentFrame.height), 92)
+        let tabH = Self.stashTabHeight
         let minY = full.minY + Self.dockEdgeMargin
         let maxY = max(minY, visible.maxY - tabH - Self.dockEdgeMargin)
         let tabY = min(maxY, max(minY, currentFrame.midY - tabH * 0.5))
@@ -461,17 +462,20 @@ final class PopOutDragController {
 
         let stashedRect = NSRect(x: tabX, y: tabY, width: tabW, height: tabH)
 
-        // Allow the window to animate cleanly below the normal lyrics minimum width.
-        win.contentMinSize = NSSize(width: tabW, height: 48)
-        presentation.stashedEdge = edge
-        presentation.isHoveringStashTab = false
+        // Allow the window to animate cleanly down to the native Apple PiP edge tab size.
+        win.contentMinSize = NSSize(width: tabW, height: tabH)
+        withAnimation(MiniPlayerMotion.smooth) {
+            presentation.stashedEdge = edge
+            presentation.isHoveringStashTab = false
+        }
         onStashChanged(true)
 
         springAnimator.animate(
             window: win,
             to: stashedRect,
-            response: 0.54,
-            dampingRatio: 0.97
+            initialVelocity: velocity,
+            response: 0.42,
+            dampingRatio: 0.90
         )
     }
 
@@ -1257,13 +1261,14 @@ private struct PopOutLyricsContentView: View {
             let stashedEdge = presentationState.stashedEdge
             let isCompact = height < Self.compactThresholdHeight
             let resolvedRadius: CGFloat = stashedEdge != nil
-                ? 18
+                ? 20
                 : (isCompact ? min(cornerRadius, max(14, height * 0.26)) : cornerRadius)
             let shape = RoundedRectangle(cornerRadius: resolvedRadius, style: .continuous)
 
             Group {
                 if let edge = stashedEdge {
                     stashedTabView(edge: edge, shape: shape)
+                        .transition(.opacity)
                 } else if isCompact {
                     ZStack(alignment: .top) {
                         LyricsViewportHost(
@@ -1283,6 +1288,7 @@ private struct PopOutLyricsContentView: View {
                             .opacity(isWindowHovered || isTopBarHovered ? 1 : 0)
                             .animation(.easeOut(duration: 0.14), value: isWindowHovered || isTopBarHovered)
                     }
+                    .transition(.opacity)
                 } else {
                     VStack(spacing: 0) {
                         topBar(isCompact: false, windowHeight: height)
@@ -1300,6 +1306,7 @@ private struct PopOutLyricsContentView: View {
                         .padding(.bottom, 6)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
+                    .transition(.opacity)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1308,20 +1315,21 @@ private struct PopOutLyricsContentView: View {
                     DroppyPanelSurface(cornerRadius: resolvedRadius)
                     // Keep a subtle >= 0.05 alpha floor inside the rounded shape so macOS WindowServer
                     // never treats transparent Liquid Glass pixels as click-through.
-                    shape.fill((colorScheme == .dark ? Color.black : Color.white).opacity(stashedEdge != nil ? 0.18 : 0.06))
+                    shape.fill((colorScheme == .dark ? Color.black : Color.white).opacity(stashedEdge != nil ? 0.22 : 0.06))
                 }
             }
             .overlay {
                 if stashedEdge != nil {
                     shape
                         .strokeBorder(
-                            (colorScheme == .dark ? Color.white : Color.black).opacity(presentationState.isHoveringStashTab ? 0.28 : 0.16),
+                            (colorScheme == .dark ? Color.white : Color.black).opacity(presentationState.isHoveringStashTab ? 0.20 : 0.12),
                             lineWidth: 1
                         )
                         .allowsHitTesting(false)
                 }
             }
             .clipShape(shape)
+            .animation(.easeOut(duration: 0.18), value: stashedEdge != nil)
             .onHover { hovering in
                 isWindowHovered = hovering
             }
@@ -1332,19 +1340,22 @@ private struct PopOutLyricsContentView: View {
     private func stashedTabView(edge: PopOutStashEdge, shape: RoundedRectangle) -> some View {
         let symbol = edge == .right ? "chevron.compact.left" : "chevron.compact.right"
         let bleed = PopOutDragController.stashOffscreenBleed
+        let hovered = presentationState.isHoveringStashTab
+        let nudgeX: CGFloat = hovered ? (edge == .right ? -2.5 : 2.5) : 0
 
         ZStack {
             Image(systemName: symbol)
-                .font(.system(size: 24, weight: .bold))
+                .font(.system(size: 26, weight: .semibold))
                 .foregroundStyle(
                     LyricInk(
                         base: nil,
-                        opacity: presentationState.isHoveringStashTab ? 0.98 : 0.80
+                        opacity: hovered ? 0.98 : 0.80
                     )
                 )
+                .offset(x: nudgeX)
                 .padding(.leading, edge == .left ? bleed : 0)
                 .padding(.trailing, edge == .right ? bleed : 0)
-                .animation(.easeOut(duration: 0.12), value: presentationState.isHoveringStashTab)
+                .animation(.spring(response: 0.24, dampingFraction: 0.82), value: hovered)
 
             PopOutStashTabCatcher(
                 dragController: dragController,

@@ -71,6 +71,13 @@ struct BetterLyricsSettingsPane: View {
                 subtitle: "Holds Droppy's shelf open while Better Lyrics is visible and music is playing.",
                 isOn: droplet.holdShelfWhilePlayingBinding
             )
+            DropletSliderRow(
+                title: "Lyric font boldness",
+                value: droplet.lyricFontWeight.displayName,
+                binding: droplet.lyricFontWeightSliderBinding,
+                range: 0...4,
+                step: 1
+            )
             DropletControlRow(title: "Active player") {
                 DropletValuePill(text: activePlayerStatus)
             }
@@ -176,7 +183,7 @@ struct BetterLyricsSettingsPane: View {
         DropletSettingsCard {
             DropletControlRow(
                 title: "Mini player",
-                infoTip: "Floating player with Mini, Compact, Expanded, Lyrics, and Up Next views. Scroll or pinch on the player to morph smoothly between sizes."
+                infoTip: "Floating player with Mini, Compact, Expanded, Lyrics, and Up Next views. Automatically collapses when nothing is playing and reappears when music resumes."
             ) {
                 Button(droplet.isMiniPlayerOpen ? "Close" : "Open") {
                     droplet.toggleMiniPlayer()

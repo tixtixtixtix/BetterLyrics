@@ -455,6 +455,7 @@ public final class LyricsLayout {
         let revision: Int
         let width: Int
         let scaleBucket: Int
+        let weightRaw: Int
     }
 
     // Bounded multi-entry caches so simultaneous shelf widget + pop-out + mini player widths never thrash each other.
@@ -463,14 +464,20 @@ public final class LyricsLayout {
     private static var revCacheOrder: [RevisionCacheKey] = []
     private static var revCacheEntries: [RevisionCacheKey: LyricsLayout] = [:]
 
-    /// Fast zero-allocation cache lookup keyed by monotonic lyrics revision, bucketed width, and font scale.
-    public static func cached(for lines: [LyricLine], revision: Int, width: CGFloat, fontScale: CGFloat = 1.0) -> LyricsLayout {
+    /// Fast zero-allocation cache lookup keyed by monotonic lyrics revision, width, font scale, and weight.
+    public static func cached(
+        for lines: [LyricLine],
+        revision: Int,
+        width: CGFloat,
+        fontScale: CGFloat = 1.0,
+        weight: LyricFontWeightOption = .semibold
+    ) -> LyricsLayout {
         let bucketWidth = max(80, width.rounded())
         let scaleBucket = Int((fontScale * 100).rounded())
-        let key = RevisionCacheKey(revision: revision, width: Int(bucketWidth), scaleBucket: scaleBucket)
+        let key = RevisionCacheKey(revision: revision, width: Int(bucketWidth), scaleBucket: scaleBucket, weightRaw: weight.rawValue)
         if let hit = revCacheEntries[key] { return hit }
-        let built = LyricsLayout(lines: lines, width: bucketWidth, fontScale: fontScale)
-        if revCacheOrder.count >= 16, let oldest = revCacheOrder.first {
+        let built = LyricsLayout(lines: lines, width: bucketWidth, fontScale: fontScale, weight: weight)
+        if revCacheOrder.count >= 20, let oldest = revCacheOrder.first {
             revCacheOrder.removeFirst()
             revCacheEntries.removeValue(forKey: oldest)
         }
@@ -479,13 +486,18 @@ public final class LyricsLayout {
         return built
     }
 
-    public static func cached(for lines: [LyricLine], width: CGFloat, fontScale: CGFloat = 1.0) -> LyricsLayout {
+    public static func cached(
+        for lines: [LyricLine],
+        width: CGFloat,
+        fontScale: CGFloat = 1.0,
+        weight: LyricFontWeightOption = .semibold
+    ) -> LyricsLayout {
         let bucketWidth = max(80, width.rounded())
         let scaleBucket = Int((fontScale * 100).rounded())
-        let key = "\(Int(bucketWidth))|\(scaleBucket)|\(lines.count)|\(lines.first?.text ?? "")|\(lines.last?.text ?? "")|\(lines.last?.start ?? 0)"
+        let key = "\(Int(bucketWidth))|\(scaleBucket)|\(weight.rawValue)|\(lines.count)|\(lines.first?.text ?? "")|\(lines.last?.text ?? "")|\(lines.last?.start ?? 0)"
         if let hit = cacheEntries[key] { return hit }
-        let built = LyricsLayout(lines: lines, width: bucketWidth, fontScale: fontScale)
-        if cacheOrder.count >= 16, let oldest = cacheOrder.first {
+        let built = LyricsLayout(lines: lines, width: bucketWidth, fontScale: fontScale, weight: weight)
+        if cacheOrder.count >= 20, let oldest = cacheOrder.first {
             cacheOrder.removeFirst()
             cacheEntries.removeValue(forKey: oldest)
         }
@@ -631,14 +643,12 @@ public final class LyricsLayout {
         return result
     }
 
-    private init(lines: [LyricLine], width: CGFloat, fontScale: CGFloat = 1.0) {
+    private init(lines: [LyricLine], width: CGFloat, fontScale: CGFloat = 1.0, weight: LyricFontWeightOption = .semibold) {
         self.width = width
         let resolvedFontSize = (Self.fontSize * fontScale).rounded(.toNearestOrAwayFromZero)
         let resolvedBgFontSize = (Self.bgFontSize * fontScale).rounded(.toNearestOrAwayFromZero)
-        // Mini Player uses crisp semibold typography (`22 pt` main, `16 pt` background);
-        // shelf and pop-out keep the original bold weight.
-        let resolvedMainFont = NSFont.systemFont(ofSize: resolvedFontSize, weight: fontScale > 1.05 ? .semibold : .bold)
-        let resolvedBgFont = NSFont.systemFont(ofSize: resolvedBgFontSize, weight: fontScale > 1.05 ? .medium : .semibold)
+        let resolvedMainFont = NSFont.systemFont(ofSize: resolvedFontSize, weight: weight.nsFontWeight)
+        let resolvedBgFont = NSFont.systemFont(ofSize: resolvedBgFontSize, weight: weight.bgNSFontWeight)
         self.fontSize = resolvedFontSize
         self.bgFontSize = resolvedBgFontSize
         self.nsFont = resolvedMainFont

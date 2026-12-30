@@ -26,6 +26,7 @@ private struct LyricsCursor: Equatable {
     let width: CGFloat
     let height: CGFloat
     let lyricsRevision: Int
+    let fontWeightRaw: Int
 }
 
 private struct StageClockTrigger: Equatable {
@@ -198,7 +199,8 @@ struct ExpandedLyricsStage: View {
 
     @ViewBuilder
     private func loadedStage(lines: [LyricLine], synced: Bool, credit: LyricsCredit?, lyricsRevision: Int) -> some View {
-        let layout = LyricsLayout.cached(for: lines, revision: lyricsRevision, width: stageWidth, fontScale: fontScale)
+        let weight = song.lyricFontWeight
+        let layout = LyricsLayout.cached(for: lines, revision: lyricsRevision, width: stageWidth, fontScale: fontScale, weight: weight)
         let currentAnchorY = anchorY
         let currentHeight = stageHeight
         let currentWidth = stageWidth
@@ -240,7 +242,8 @@ struct ExpandedLyricsStage: View {
             isOpen: isOpen,
             width: currentWidth.rounded(),
             height: currentHeight.rounded(),
-            lyricsRevision: lyricsRevision
+            lyricsRevision: lyricsRevision,
+            fontWeightRaw: weight.rawValue
         )
 
         ZStack(alignment: .topLeading) {
@@ -283,7 +286,7 @@ struct ExpandedLyricsStage: View {
                     nsFont: layout.nsFont,
                     bgFontSize: layout.bgFontSize,
                     bgNSFont: layout.bgNSFont,
-                    usesSemiboldStyle: fontScale > 1.05,
+                    fontWeight: weight,
                     isCurrent: isCurrent,
                     isOpen: isOpen,
                     synced: synced,
@@ -323,7 +326,8 @@ struct ExpandedLyricsStage: View {
             snapOffset(initialOffset, tracking: isOpen)
         }
         .onChange(of: cursor) { old, next in
-            let freshLayout = LyricsLayout.cached(for: lines, revision: next.lyricsRevision, width: next.width, fontScale: fontScale)
+            let nextWeight = LyricFontWeightOption(rawValue: next.fontWeightRaw) ?? .semibold
+            let freshLayout = LyricsLayout.cached(for: lines, revision: next.lyricsRevision, width: next.width, fontScale: fontScale, weight: nextWeight)
             let nextAnchor = next.height * (next.height < 100 ? 0.48 : 0.42)
             let nextOffset: CGFloat = synced && next.focus < freshLayout.lines.count
                 ? nextAnchor - freshLayout.lines[next.focus].midY
@@ -333,7 +337,7 @@ struct ExpandedLyricsStage: View {
                 snapOffset(nextOffset, tracking: next.isOpen)
             } else if !next.isOpen {
                 snapOffset(nextOffset, tracking: false)
-            } else if !old.isOpen || old.width != next.width || old.height != next.height || !isTrackingLive || LyricsMotion.isReduced {
+            } else if !old.isOpen || old.width != next.width || old.height != next.height || old.fontWeightRaw != next.fontWeightRaw || !isTrackingLive || LyricsMotion.isReduced {
                 snapOffset(nextOffset, tracking: true)
             } else if synced, old.focus != next.focus, abs((displayOffset ?? nextOffset) - nextOffset) > 0.5 {
                 previousOffset = displayOffset ?? nextOffset
@@ -354,7 +358,7 @@ private struct LyricRow: View {
     let nsFont: NSFont
     let bgFontSize: CGFloat
     let bgNSFont: NSFont
-    let usesSemiboldStyle: Bool
+    let fontWeight: LyricFontWeightOption
     let isCurrent: Bool
     let isOpen: Bool
     let synced: Bool
@@ -389,7 +393,7 @@ private struct LyricRow: View {
                     )
                 } else {
                     Text(main.wrappedText)
-                        .font(.system(size: fontSize, weight: usesSemiboldStyle ? .semibold : .bold))
+                        .font(.system(size: fontSize, weight: fontWeight.swiftUIWeight))
                         .tracking(LyricsLayout.tracking)
                         .lineSpacing(LyricsLayout.rowGap)
                         .foregroundStyle(LyricInk(base: inkBase, opacity: opacity))
@@ -423,7 +427,7 @@ private struct LyricRow: View {
                     )
                 } else {
                     Text(bg.wrappedText)
-                        .font(.system(size: bgFontSize, weight: usesSemiboldStyle ? .medium : .semibold))
+                        .font(.system(size: bgFontSize, weight: fontWeight.bgSwiftUIWeight))
                         .tracking(LyricsLayout.bgTracking)
                         .lineSpacing(LyricsLayout.bgRowGap)
                         .foregroundStyle(LyricInk(base: inkBase, opacity: bgInactive))
@@ -455,6 +459,7 @@ private enum LyricGlyphBitmapCache {
         let isBackground: Bool
         let widthBucket: Int
         let fontBucket: Int
+        let fontDescriptorHash: Int
         let scaleBucket: Int
         let colorKey: UInt32
     }
@@ -487,6 +492,7 @@ private enum LyricGlyphBitmapCache {
             isBackground: isBackground,
             widthBucket: Int(contentWidth.rounded()),
             fontBucket: Int((nsFont.pointSize * 10).rounded()),
+            fontDescriptorHash: nsFont.fontDescriptor.hash,
             scaleBucket: Int((clampedScale * 100).rounded()),
             colorKey: colorKey
         )

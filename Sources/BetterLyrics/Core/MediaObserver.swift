@@ -400,7 +400,9 @@ enum AppleEventsMediaBridge {
             guard !title.isEmpty else { return nil }
             let artist = (item.artist ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let rawArt = item.thumbnailURL ?? item.artworkURL
-            let artURL = rawArt.flatMap { URL(string: $0) }
+            let artURL = rawArt
+                .flatMap { URL(string: $0) }
+                .map { TrackMediaExtras.upgradeArtworkURL($0, targetDimension: 240) }
             let vid = item.audioVideoId ?? item.videoId
             let oneBased = item.index.map { $0 >= 1 ? $0 : ($0 + 1) } ?? (zeroBased + 1)
             return QueueTrackItem(
@@ -692,6 +694,8 @@ public final class LyricsController {
     /// Active visible viewport tokens (shelf widget while shelf is open, pop-out window while shown).
     /// Polling and shelf-hold run strictly while non-empty; 0% idle CPU/GPU when empty.
     private var visibleTokens: Set<UUID> = []
+    /// Lightweight playback-watch tokens (e.g. collapsed Mini Player waiting for playback to start).
+    private var backgroundWatchTokens: Set<UUID> = []
     private var isShelfWidgetMounted = false
     private var shelfObserver: AnyCancellable?
     private var distributedObservers: [NSObjectProtocol] = []
@@ -712,6 +716,10 @@ public final class LyricsController {
 
     // Clock reconciliation & stale-timestamp guard state (mirroring RadianTweaks Player.swift)
     private var asked: Date?
+    /// Optimistic play/pause & like locks prevent in-flight polls from flickering back to stale state
+    /// while Apple Music / Spotify / Kaset finish processing a button tap.
+    private var optimisticPlayState: (isPlaying: Bool, until: Date)?
+    private var optimisticLikeState: (isLiked: Bool, until: Date)?
     private var clockGeneration = 0
     private var hasClockLock = false
     private var driftStreak = 0
@@ -791,6 +799,7 @@ public final class LyricsController {
         recheckWorkItem?.cancel()
         recheckWorkItem = nil
         visibleTokens.removeAll()
+        backgroundWatchTokens.removeAll()
         artworkConsumerTokens.removeAll()
         lastArtworkTrackKey = ""
         lastArtworkURLString = nil
@@ -805,6 +814,22 @@ public final class LyricsController {
     // MARK: - Visibility & Shelf Hold
 
     var hasVisibleSurface: Bool { !visibleTokens.isEmpty }
+    var hasBackgroundWatch: Bool { !backgroundWatchTokens.isEmpty }
+
+    func registerBackgroundPlaybackWatch(_ token: UUID) {
+        let wasIdle = visibleTokens.isEmpty && backgroundWatchTokens.isEmpty
+        backgroundWatchTokens.insert(token)
+        if wasIdle {
+            hasClockLock = false
+            refreshNow()
+        }
+        updatePollingAndShelfHold()
+    }
+
+    func unregisterBackgroundPlaybackWatch(_ token: UUID) {
+        backgroundWatchTokens.remove(token)
+        updatePollingAndShelfHold()
+    }
 
     func registerVisibleSurface(_ token: UUID, isShelfWidget: Bool, needsArtwork: Bool = false) {
         let wasEmpty = visibleTokens.isEmpty
@@ -816,6 +841,9 @@ public final class LyricsController {
             if !hadArtworkConsumers && song.hasTrack {
                 syncArtworkAndExtrasForCurrentSong(artworkURLString: lastArtworkURLString, force: song.artworkImage == nil)
             }
+        }
+        if song.hasTrack && song.lyrics == .idle {
+            syncLyricsForCurrentSong()
         }
         if wasEmpty {
             hasClockLock = false
@@ -860,7 +888,7 @@ public final class LyricsController {
             _ = host?.shelf.setHoldsOpen(shouldHoldShelf)
         }
 
-        guard hasVisibleSurface else {
+        guard hasVisibleSurface || hasBackgroundWatch else {
             pollTimer?.invalidate()
             pollTimer = nil
             currentPollInterval = 0
@@ -870,7 +898,12 @@ public final class LyricsController {
         }
 
         let desiredInterval: TimeInterval
-        if song.hasTrack && song.isPlaying {
+        if !hasVisibleSurface {
+            // Lightweight background watch (e.g. collapsed Mini Player waiting for music to start).
+            // Apple Music & Spotify also push instant DistributedNotifications; this calm 3s tick
+            // covers Kaset/KasetPlus and performs zero Apple Events when no music app is running.
+            desiredInterval = 3.0
+        } else if song.hasTrack && song.isPlaying {
             if song.sourceApp?.sendsDistributedNotifications == false {
                 // Kaset does not push DistributedNotifications, so poll cleanly at 1.2s once locked.
                 desiredInterval = hasClockLock ? 1.2 : 0.5
@@ -940,15 +973,23 @@ public final class LyricsController {
 
     public func togglePlayPause() {
         guard song.hasTrack, let source = song.sourceApp else { return }
-        // Optimistic immediate toggle for instant UI responsiveness.
         let nowPos = song.position(at: .now)
-        song.isPlaying.toggle()
-        song.move(to: nowPos, notify: true)
+        let targetPlaying = !song.isPlaying
+        // Discard any in-flight poll or pending recheck captured before this tap and hold the
+        // optimistic state briefly until the player confirms (eliminates play/pause icon flicker).
+        recheckWorkItem?.cancel()
+        recheckWorkItem = nil
+        clockGeneration &+= 1
+        optimisticPlayState = (targetPlaying, Date.now.addingTimeInterval(1.5))
         hasClockLock = false
+        song.isPlaying = targetPlaying
+        song.move(to: nowPos, notify: true)
+        onDiscreteStateChange?()
+
         let pid = Self.runningPID(for: source)
         Task { [weak self] in
             await AppleEventsMediaBridge.togglePlayPause(source: source, pid: pid)
-            await MainActor.run { self?.scheduleRecheck() }
+            await MainActor.run { self?.scheduleRecheck(after: 0.45) }
         }
         updatePollingAndShelfHold()
     }
@@ -976,13 +1017,16 @@ public final class LyricsController {
     public func toggleLike() {
         guard song.hasTrack, let source = song.sourceApp, source.supportsLikeMutation else { return }
         let currentlyLiked = song.isLiked
-        song.isLiked = !currentlyLiked
+        let targetLiked = !currentlyLiked
+        optimisticLikeState = (targetLiked, Date.now.addingTimeInterval(0.95))
+        song.isLiked = targetLiked
         let pid = Self.runningPID(for: source)
         Task { [weak self] in
             let confirmed = await AppleEventsMediaBridge.toggleLike(source: source, pid: pid, currentlyLiked: currentlyLiked)
             await MainActor.run {
                 guard let self else { return }
                 self.song.isLiked = confirmed
+                self.optimisticLikeState = (confirmed, Date.now.addingTimeInterval(0.6))
             }
         }
     }
@@ -1092,7 +1136,7 @@ public final class LyricsController {
 
     private func handleExternalMediaNotification(source: MediaSourceApp) {
         guard isActive, enabledSources().contains(source) else { return }
-        guard hasVisibleSurface else {
+        guard hasVisibleSurface || hasBackgroundWatch else {
             // While hidden, only clear stale lock so reopening snaps immediately.
             hasClockLock = false
             return
@@ -1186,7 +1230,18 @@ public final class LyricsController {
         if song.sourceApp != snap.source { song.sourceApp = snap.source }
         if song.length != snap.duration { song.length = snap.duration }
         if song.canSeek != snap.canSeek { song.canSeek = snap.canSeek }
-        if let liked = snap.isLiked, song.isLiked != liked { song.isLiked = liked }
+
+        if let liked = snap.isLiked {
+            if let optLike = optimisticLikeState, !isNew, optLike.until > .now {
+                if liked == optLike.isLiked {
+                    optimisticLikeState = nil
+                    if song.isLiked != liked { song.isLiked = liked }
+                }
+            } else {
+                optimisticLikeState = nil
+                if song.isLiked != liked { song.isLiked = liked }
+            }
+        }
 
         // Keep optimistic user seek visible for 0.6s until the player reflects the seek.
         if let asked, asked.timeIntervalSinceNow > -0.6, !isNew {
@@ -1197,6 +1252,8 @@ public final class LyricsController {
 
         if isNew {
             clockGeneration &+= 1
+            optimisticPlayState = nil
+            optimisticLikeState = nil
             hasClockLock = false
             driftStreak = 0
             lastDriftSign = 0
@@ -1210,15 +1267,48 @@ public final class LyricsController {
             song.upNextQueue = []
         }
 
-        if song.isPlaying != snap.isPlaying { song.isPlaying = snap.isPlaying }
-        let effectiveRate = (snap.playbackRate > 0 && snap.playbackRate <= 4) ? snap.playbackRate : 1.0
+        // Hold optimistic play/pause steady until the player reflects the new state (prevents flicker).
+        var effectiveSnap = snap
+        if let optPlay = optimisticPlayState, !isNew, optPlay.until > .now {
+            if snap.isPlaying == optPlay.isPlaying {
+                optimisticPlayState = nil
+            } else {
+                effectiveSnap = MediaSnapshot(
+                    source: snap.source,
+                    title: snap.title,
+                    artist: snap.artist,
+                    album: snap.album,
+                    duration: snap.duration,
+                    elapsed: song.position(at: .now),
+                    isPlaying: optPlay.isPlaying,
+                    playbackRate: optPlay.isPlaying ? 1.0 : 0.0,
+                    videoID: snap.videoID,
+                    canSeek: snap.canSeek,
+                    artworkURLString: snap.artworkURLString,
+                    isLiked: snap.isLiked,
+                    sentAt: snap.sentAt,
+                    receivedAt: snap.receivedAt
+                )
+                scheduleRecheck(after: 0.35)
+            }
+        } else {
+            optimisticPlayState = nil
+        }
+
+        if song.isPlaying != effectiveSnap.isPlaying { song.isPlaying = effectiveSnap.isPlaying }
+        let effectiveRate = (effectiveSnap.playbackRate > 0 && effectiveSnap.playbackRate <= 4) ? effectiveSnap.playbackRate : 1.0
         if song.playbackRate != effectiveRate { song.playbackRate = effectiveRate }
 
-        reconcileClock(snapshot: snap, isNew: isNew)
+        reconcileClock(snapshot: effectiveSnap, isNew: isNew)
 
         if isNew {
             lastArtworkURLString = snap.artworkURLString
-            syncLyricsForCurrentSong()
+            if hasVisibleSurface || effectiveSnap.isPlaying {
+                syncLyricsForCurrentSong()
+            } else {
+                lastLyricsKey = ""
+                song.lyrics = .idle
+            }
             if !artworkConsumerTokens.isEmpty {
                 syncArtworkAndExtrasForCurrentSong(artworkURLString: snap.artworkURLString, force: true)
             } else {
@@ -1428,6 +1518,7 @@ public final class LyricsController {
             self.song.isLiked = false
             self.song.artworkImage = nil
             self.song.artworkBlurredImage = nil
+            self.song.artworkVideoURL = nil
             self.song.artworkAccentColor = LyricsPlaybackModel.defaultAccentColor
             self.song.artworkSecondaryColor = LyricsPlaybackModel.defaultSecondaryAccentColor
             self.song.upNextQueue = []
@@ -1442,7 +1533,7 @@ public final class LyricsController {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.7, execute: work)
     }
 
-    private func scheduleRecheck() {
+    private func scheduleRecheck(after delay: TimeInterval = 0.7) {
         recheckWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
@@ -1450,7 +1541,7 @@ public final class LyricsController {
             self.refreshNow()
         }
         recheckWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     // MARK: - Lyrics Fetch Lifecycle
@@ -1500,27 +1591,52 @@ public final class LyricsController {
         if !force, trackKey == lastArtworkTrackKey, song.artworkImage != nil { return }
         lastArtworkTrackKey = trackKey
         artworkTask?.cancel()
+        // Clear any previous track's animated video immediately so the next track's static art appears cleanly.
+        if song.artworkVideoURL != nil {
+            song.artworkVideoURL = nil
+        }
 
         let title = song.title
         let artist = song.artist
+        let album = song.album
         let pid = Self.runningPID(for: source)
         let directURL = artworkURLString.flatMap { URL(string: $0) }
 
         artworkTask = Task { [weak self] in
-            async let enrichmentTask = TrackMediaExtras.fetchEnrichment(title: title, artist: artist)
+            async let enrichmentTask = TrackMediaExtras.fetchEnrichment(title: title, artist: artist, album: album)
 
             var resolved: TrackMediaExtras.ResolvedArtwork?
             if let directURL {
-                resolved = await TrackMediaExtras.resolveArtwork(url: directURL)
+                let upgradedURL = TrackMediaExtras.upgradeArtworkURL(directURL, targetDimension: 1000)
+                if upgradedURL != directURL {
+                    resolved = await TrackMediaExtras.resolveArtwork(url: upgradedURL)
+                }
+                if resolved == nil {
+                    resolved = await TrackMediaExtras.resolveArtwork(url: directURL)
+                }
             } else if source == .music {
                 if let rawData = await AppleEventsMediaBridge.fetchAppleMusicArtworkData(pid: pid) {
                     resolved = TrackMediaExtras.resolveArtwork(data: rawData, cacheKey: trackKey)
                 }
             }
 
+            // Deliver immediate high-res static artwork right away without waiting for animated video HTML scrape.
+            if let earlyResolved = resolved, !earlyResolved.isLowResolution {
+                await MainActor.run {
+                    guard let self, !Task.isCancelled, self.lastArtworkTrackKey == trackKey else { return }
+                    self.song.artworkBlurredImage = earlyResolved.blurredImage
+                    self.song.artworkAccentColor = earlyResolved.primaryColor
+                    self.song.artworkSecondaryColor = earlyResolved.secondaryColor
+                    self.song.artworkImage = earlyResolved.image
+                }
+            }
+
             let enrichment = await enrichmentTask
-            if resolved == nil, let fallbackURL = enrichment.fallbackArtworkURL {
-                resolved = await TrackMediaExtras.resolveArtwork(url: fallbackURL)
+            // Upgrade automatically to crisp 1000×1000 Apple/iTunes album cover if direct art is missing or low-res (<300px).
+            if (resolved == nil || resolved?.isLowResolution == true),
+               let fallbackURL = enrichment.fallbackArtworkURL,
+               let hiResFallback = await TrackMediaExtras.resolveArtwork(url: fallbackURL) {
+                resolved = hiResFallback
             }
 
             await MainActor.run {
@@ -1528,11 +1644,16 @@ public final class LyricsController {
                 if self.song.isExplicit != enrichment.isExplicit {
                     self.song.isExplicit = enrichment.isExplicit
                 }
+                if self.song.artworkVideoURL != enrichment.animatedArtworkURL {
+                    self.song.artworkVideoURL = enrichment.animatedArtworkURL
+                }
                 if let resolved {
-                    self.song.artworkBlurredImage = resolved.blurredImage
-                    self.song.artworkAccentColor = resolved.primaryColor
-                    self.song.artworkSecondaryColor = resolved.secondaryColor
-                    self.song.artworkImage = resolved.image
+                    if self.song.artworkImage !== resolved.image {
+                        self.song.artworkBlurredImage = resolved.blurredImage
+                        self.song.artworkAccentColor = resolved.primaryColor
+                        self.song.artworkSecondaryColor = resolved.secondaryColor
+                        self.song.artworkImage = resolved.image
+                    }
                 } else {
                     self.song.artworkBlurredImage = nil
                     self.song.artworkAccentColor = LyricsPlaybackModel.defaultAccentColor

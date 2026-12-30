@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import QuartzCore
 import SwiftUI
 
@@ -26,25 +27,25 @@ extension AnyTransition {
 }
 
 enum MiniPlayerMotion {
-    /// Primary Apple-style overshoot spring for tier morphs, artwork scale-down, and lyrics drawer growth.
+    /// Primary Apple-style spring for tier morphs, artwork scale-down, and lyrics drawer growth.
     static var morph: Animation {
         LyricsMotion.isReduced
             ? .easeOut(duration: 0.16)
-            : .spring(response: 0.36, dampingFraction: 0.80)
+            : .spring(response: 0.36, dampingFraction: 0.84)
     }
 
-    /// Snappy spring for elastic boundary snap-back and tactile button feedback.
+    /// Buttery single-settle spring for elastic boundary snap-back and tactile button feedback.
     static var elasticSnapBack: Animation {
         LyricsMotion.isReduced
             ? .easeOut(duration: 0.14)
-            : .spring(response: 0.30, dampingFraction: 0.64)
+            : .spring(response: 0.34, dampingFraction: 0.72)
     }
 
-    /// Smooth critically-damped curve for background opacity/blur cross-fades and stash transitions.
+    /// Smooth critically-damped curve for background cross-fades and idle collapse transitions.
     static var smooth: Animation {
         LyricsMotion.isReduced
             ? .easeOut(duration: 0.14)
-            : .spring(response: 0.32, dampingFraction: 0.88)
+            : .spring(response: 0.30, dampingFraction: 0.90)
     }
 }
 
@@ -263,13 +264,175 @@ final class LiveWaveformNSView: NSView {
     }
 }
 
-// MARK: - Progressive-Fade Album Artwork (100% Opaque Edges, NO Flip Transition)
+// MARK: - Hardware-Decoded Looping Animated Album Artwork (AVFoundation GPU Layer)
+
+/// Pure-GPU looping Apple Music animated album cover (`AVQueuePlayer` + `AVPlayerLooper` for
+/// direct `.mp4` loops, with `.m3u8` fallback). Muted, never prevents display sleep, cross-fades
+/// smoothly over static artwork only once the first video frame is ready, and pauses immediately
+/// (0% CPU/GPU) when playback pauses, the player hides/stashes, or Reduce Motion is enabled.
+struct AnimatedArtworkVideoView: NSViewRepresentable {
+    let url: URL
+    let shouldPlay: Bool
+
+    func makeNSView(context: Context) -> AnimatedArtworkVideoNSView {
+        let view = AnimatedArtworkVideoNSView(frame: .zero)
+        view.update(url: url, shouldPlay: shouldPlay)
+        return view
+    }
+
+    func updateNSView(_ nsView: AnimatedArtworkVideoNSView, context: Context) {
+        nsView.update(url: url, shouldPlay: shouldPlay)
+    }
+
+    static func dismantleNSView(_ nsView: AnimatedArtworkVideoNSView, coordinator: ()) {
+        nsView.teardown()
+    }
+}
+
+final class AnimatedArtworkVideoNSView: NSView {
+    private let playerLayer = AVPlayerLayer()
+    private var queuePlayer: AVQueuePlayer?
+    private var looper: AVPlayerLooper?
+    private var hlsPlayer: AVPlayer?
+    private var endObserver: NSObjectProtocol?
+    private var readyObserver: NSKeyValueObservation?
+    private var currentURL: URL?
+    private var isPlayingDesired = false
+    private var isReadyVisible = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.masksToBounds = true
+        layer?.backgroundColor = NSColor.clear.cgColor
+
+        playerLayer.videoGravity = .resizeAspectFill
+        playerLayer.opacity = 0.0
+        playerLayer.backgroundColor = NSColor.clear.cgColor
+        layer?.addSublayer(playerLayer)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        playerLayer.frame = bounds
+        CATransaction.commit()
+    }
+
+    func update(url: URL, shouldPlay: Bool) {
+        let effectivePlay = shouldPlay && !LyricsMotion.isReduced
+        if currentURL != url {
+            loadVideo(url: url, playImmediately: effectivePlay)
+        } else if isPlayingDesired != effectivePlay {
+            isPlayingDesired = effectivePlay
+            applyPlaybackState()
+        }
+    }
+
+    func teardown() {
+        readyObserver?.invalidate()
+        readyObserver = nil
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+            self.endObserver = nil
+        }
+        looper?.disableLooping()
+        looper = nil
+        queuePlayer?.pause()
+        queuePlayer?.removeAllItems()
+        queuePlayer = nil
+        hlsPlayer?.pause()
+        hlsPlayer = nil
+        playerLayer.player = nil
+        currentURL = nil
+        isPlayingDesired = false
+        isReadyVisible = false
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        playerLayer.opacity = 0.0
+        CATransaction.commit()
+    }
+
+    private func loadVideo(url: URL, playImmediately: Bool) {
+        teardown()
+        currentURL = url
+        isPlayingDesired = playImmediately
+
+        let asset = AVURLAsset(url: url)
+        let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = 8.0
+        item.preferredMaximumResolution = CGSize(width: 1080, height: 1080)
+
+        if url.pathExtension.lowercased() == "mp4" {
+            let qp = AVQueuePlayer()
+            qp.isMuted = true
+            qp.volume = 0
+            qp.allowsExternalPlayback = false
+            qp.preventsDisplaySleepDuringVideoPlayback = false
+            qp.automaticallyWaitsToMinimizeStalling = false
+            let playerLooper = AVPlayerLooper(player: qp, templateItem: item)
+            queuePlayer = qp
+            looper = playerLooper
+            playerLayer.player = qp
+        } else {
+            let p = AVPlayer(playerItem: item)
+            p.isMuted = true
+            p.volume = 0
+            p.allowsExternalPlayback = false
+            p.preventsDisplaySleepDuringVideoPlayback = false
+            p.actionAtItemEnd = .none
+            endObserver = NotificationCenter.default.addObserver(
+                forName: .AVPlayerItemDidPlayToEndTime,
+                object: item,
+                queue: .main
+            ) { [weak p] _ in
+                p?.seek(to: .zero)
+                p?.play()
+            }
+            hlsPlayer = p
+            playerLayer.player = p
+        }
+
+        readyObserver = playerLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self] layer, _ in
+            let ready = layer.isReadyForDisplay
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.currentURL == url else { return }
+                if ready && !self.isReadyVisible {
+                    self.isReadyVisible = true
+                    CATransaction.begin()
+                    CATransaction.setAnimationDuration(LyricsMotion.isReduced ? 0.0 : 0.35)
+                    self.playerLayer.opacity = 1.0
+                    CATransaction.commit()
+                }
+            }
+        }
+
+        applyPlaybackState()
+    }
+
+    private func applyPlaybackState() {
+        if isPlayingDesired {
+            queuePlayer?.play()
+            hlsPlayer?.play()
+        } else {
+            queuePlayer?.pause()
+            hlsPlayer?.pause()
+        }
+    }
+}
+
+// MARK: - Progressive-Fade Album Artwork (Static + Animated Cover, 100% Opaque Edges)
 
 /// Renders album artwork with a smooth progressive cross-fade on track changes (never a flip
-/// transition) and subtle play/pause scale response, with optional animated bottom melt into
-/// the blurred Expanded background.
+/// transition), seamless hardware-decoded Apple Music animated album cover overlay when available,
+/// subtle play/pause scale response, and optional animated bottom melt into the blurred backdrop.
 struct ProgressiveFadeArtworkView: View {
     let image: NSImage?
+    let videoURL: URL?
     let revision: Int
     let isPlaying: Bool
     let isActive: Bool
@@ -284,6 +447,7 @@ struct ProgressiveFadeArtworkView: View {
 
     init(
         image: NSImage?,
+        videoURL: URL? = nil,
         revision: Int,
         isPlaying: Bool,
         isActive: Bool,
@@ -292,6 +456,7 @@ struct ProgressiveFadeArtworkView: View {
         heroBottomFade: Double = 0
     ) {
         self.image = image
+        self.videoURL = videoURL
         self.revision = revision
         self.isPlaying = isPlaying
         self.isActive = isActive
@@ -311,6 +476,14 @@ struct ProgressiveFadeArtworkView: View {
                     .opacity(incomingOpacity)
             } else if outgoingImage == nil {
                 placeholderArtwork
+            }
+
+            if let videoURL, !LyricsMotion.isReduced {
+                AnimatedArtworkVideoView(
+                    url: videoURL,
+                    shouldPlay: isPlaying && isActive
+                )
+                .allowsHitTesting(false)
             }
         }
         .scaleEffect(
@@ -427,6 +600,7 @@ struct MiniPlayerProgressBar: View {
     let isActive: Bool
     let solidFillColor: Color?
     let usePlusLighter: Bool
+    var isThinTrack: Bool = false
     var scale: CGFloat = 1.0
     let onSeek: (Double) -> Void
 
@@ -458,7 +632,9 @@ struct MiniPlayerProgressBar: View {
 
                 GeometryReader { geo in
                     let trackW = max(1, geo.size.width)
-                    let trackH: CGFloat = ((isHovered || isScrubbing) && song.canSeek ? 6.8 : 5.2) * scale
+                    let baseH: CGFloat = isThinTrack ? 5.5 : 7.5
+                    let activeH: CGFloat = isThinTrack ? 7.0 : 9.0
+                    let trackH: CGFloat = ((isHovered || isScrubbing) && song.canSeek ? activeH : baseH) * scale
 
                     ZStack(alignment: .leading) {
                         Capsule(style: .continuous)
@@ -490,6 +666,7 @@ struct MiniPlayerProgressBar: View {
                             }
                     )
                     .animation(.easeOut(duration: 0.14), value: isHovered || isScrubbing)
+                    .animation(.easeOut(duration: 0.16), value: isThinTrack)
                 }
                 .frame(height: 18 * scale)
                 .onHover { isHovered = $0 }
@@ -543,36 +720,48 @@ struct MiniPlayerGlyphButton: View {
     let hitSize: CGFloat
     let foreground: Color
     let usePlusLighter: Bool
+    var highlightUsesPlusLighter: Bool = false
     let isDisabled: Bool
     let helpText: String
     let action: () -> Void
 
-    @State private var isHovered = false
+    @Environment(\.colorScheme) private var colorScheme
     @State private var isPressed = false
 
+    private var highlightBase: Color {
+        highlightUsesPlusLighter ? .white : (colorScheme == .dark ? .white : .black)
+    }
+
     var body: some View {
-        Image(systemName: systemImage)
-            .font(.system(size: fontSize, weight: weight))
-            .foregroundStyle(isDisabled ? foreground.opacity(0.35) : foreground)
-            .blendMode(usePlusLighter ? .plusLighter : .normal)
-            .opacity(isHovered && !isDisabled ? 1.0 : 0.94)
-            .contentTransition(.symbolEffect(.replace.offUp.byLayer))
-            .frame(width: hitSize, height: hitSize)
-            .scaleEffect(isPressed ? 0.82 : (isHovered && !isDisabled ? 1.08 : 1.0))
-            .animation(.spring(response: 0.24, dampingFraction: 0.70), value: isPressed)
-            .animation(.easeOut(duration: 0.12), value: isHovered)
-            .overlay {
-                MiniPlayerClickCatcher(
-                    helpText: helpText,
-                    isEnabled: !isDisabled,
-                    onHoverChanged: { isHovered = $0 },
-                    onPressChanged: { isPressed = $0 },
-                    onClick: action
-                )
-            }
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(helpText)
-            .accessibilityAddTraits(.isButton)
+        let activePress = isPressed && !isDisabled
+        ZStack {
+            Circle()
+                .fill(highlightBase.opacity(activePress ? (highlightUsesPlusLighter ? 0.24 : 0.16) : 0.0))
+                .blendMode(highlightUsesPlusLighter ? .plusLighter : .normal)
+                .frame(width: hitSize, height: hitSize)
+                .scaleEffect(activePress ? 1.0 : 0.78)
+
+            Image(systemName: systemImage)
+                .font(.system(size: fontSize, weight: weight))
+                .foregroundStyle(isDisabled ? foreground.opacity(0.32) : foreground)
+                .blendMode(usePlusLighter ? .plusLighter : .normal)
+                .contentTransition(.symbolEffect(.replace))
+        }
+        .frame(width: hitSize, height: hitSize)
+        .scaleEffect(activePress ? 0.86 : 1.0)
+        .animation(.spring(response: 0.22, dampingFraction: 0.72), value: activePress)
+        .overlay {
+            MiniPlayerClickCatcher(
+                helpText: helpText,
+                isEnabled: !isDisabled,
+                onHoverChanged: { _ in },
+                onPressChanged: { isPressed = $0 },
+                onClick: action
+            )
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(helpText)
+        .accessibilityAddTraits(.isButton)
     }
 }
 
@@ -593,7 +782,6 @@ struct MiniPlayerSideSlotButton: View {
     let onTrigger: (MiniPlayerSideAction) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
-    @State private var isHovered = false
     @State private var isPressed = false
 
     private var hasAlternate: Bool {
@@ -686,12 +874,11 @@ struct MiniPlayerSideSlotButton: View {
 
     private var iconColor: Color {
         if isDisabled {
-            return baseInk.opacity(0.26)
+            return baseInk.opacity(usePlusLighter ? 0.16 : 0.18)
         }
-        if isActiveHighlight {
-            return baseInk.opacity(0.98)
-        }
-        return baseInk.opacity(isHovered ? 0.90 : 0.64)
+        // Both activated and unactivated side buttons share the same calm translucent ink
+        // matching the timer numbers; filled vs outlined symbols distinguish active state.
+        return baseInk.opacity(usePlusLighter ? 0.64 : (colorScheme == .dark ? 0.62 : 0.54))
     }
 
     var body: some View {
@@ -699,36 +886,44 @@ struct MiniPlayerSideSlotButton: View {
             Color.clear
                 .frame(width: 36 * scale, height: 36 * scale)
         } else {
-            VStack(spacing: hasAlternate ? 3.2 * scale : 0) {
-                Image(systemName: symbolName)
-                    .font(.system(size: 19.5 * scale, weight: .semibold))
-                    .foregroundStyle(iconColor)
-                    .blendMode(usePlusLighter && !isActiveHighlight ? .plusLighter : .normal)
-                    .contentTransition(.symbolEffect(.replace.offUp.byLayer))
-                    .frame(height: 23 * scale)
-
-                if hasAlternate {
-                    HStack(spacing: 3.2 * scale) {
-                        Circle()
-                            .fill(baseInk.opacity(showingAlternate ? 0.32 : 0.95))
-                            .frame(width: 3.3 * scale, height: 3.3 * scale)
-                        Circle()
-                            .fill(baseInk.opacity(showingAlternate ? 0.95 : 0.32))
-                            .frame(width: 3.3 * scale, height: 3.3 * scale)
-                    }
+            let activePress = isPressed && !isDisabled
+            ZStack {
+                Circle()
+                    .fill(baseInk.opacity(activePress ? (usePlusLighter ? 0.24 : 0.16) : 0.0))
                     .blendMode(usePlusLighter ? .plusLighter : .normal)
+                    .frame(width: 36 * scale, height: 36 * scale)
+                    .scaleEffect(activePress ? 1.0 : 0.78)
+
+                VStack(spacing: hasAlternate ? 3.2 * scale : 0) {
+                    Image(systemName: symbolName)
+                        .font(.system(size: 19.5 * scale, weight: .semibold))
+                        .foregroundStyle(iconColor)
+                        .blendMode(usePlusLighter ? .plusLighter : .normal)
+                        .contentTransition(.symbolEffect(.replace))
+                        .frame(height: 23 * scale)
+
+                    if hasAlternate {
+                        HStack(spacing: 3.2 * scale) {
+                            Circle()
+                                .fill(baseInk.opacity(showingAlternate ? 0.26 : 0.62))
+                                .frame(width: 3.3 * scale, height: 3.3 * scale)
+                            Circle()
+                                .fill(baseInk.opacity(showingAlternate ? 0.62 : 0.26))
+                                .frame(width: 3.3 * scale, height: 3.3 * scale)
+                        }
+                        .blendMode(usePlusLighter ? .plusLighter : .normal)
+                    }
                 }
             }
             .frame(width: 38 * scale, height: 36 * scale)
-            .scaleEffect(isPressed ? 0.84 : (isHovered && !isDisabled ? 1.07 : 1.0))
-            .animation(.spring(response: 0.24, dampingFraction: 0.70), value: isPressed)
+            .scaleEffect(activePress ? 0.86 : 1.0)
+            .animation(.spring(response: 0.22, dampingFraction: 0.72), value: activePress)
             .animation(.easeOut(duration: 0.14), value: showingAlternate)
-            .animation(.easeOut(duration: 0.12), value: isHovered)
             .overlay {
                 MiniPlayerClickCatcher(
                     helpText: helpText,
                     isEnabled: !isDisabled,
-                    onHoverChanged: { isHovered = $0 },
+                    onHoverChanged: { _ in },
                     onPressChanged: { isPressed = $0 },
                     onClick: { onTrigger(activeAction) }
                 )
@@ -872,131 +1067,5 @@ struct QueueThumbnailView: View {
             }
             image = await TrackMediaExtras.loadImage(from: url)
         }
-    }
-}
-
-// MARK: - Apple-Native Animatable Stash Silhouette (True 90° Circular Arcs — ZERO Trapezoid)
-
-/// Continuous Apple-native rounded silhouette that smoothly animates `earProtrusion` from `0`
-/// (standard continuous rounded rectangle) to `tabWidth` (shallow rounded ear with tangent 90°
-/// circular concave fillets and convex corners — zero diagonal trapezoids).
-struct AppleStashShape: Shape {
-    let edge: PopOutStashEdge
-    var cornerRadius: CGFloat
-    var earProtrusion: CGFloat
-    var tabHeight: CGFloat
-
-    var animatableData: AnimatablePair<CGFloat, AnimatablePair<CGFloat, CGFloat>> {
-        get { AnimatablePair(cornerRadius, AnimatablePair(earProtrusion, tabHeight)) }
-        set {
-            cornerRadius = newValue.first
-            earProtrusion = newValue.second.first
-            tabHeight = newValue.second.second
-        }
-    }
-
-    func path(in rect: CGRect) -> Path {
-        let clampedEar = max(0, min(earProtrusion, rect.width * 0.25))
-        guard clampedEar >= 2.0, tabHeight >= 16, rect.height >= tabHeight + 22 else {
-            return RoundedRectangle(cornerRadius: min(cornerRadius, rect.height * 0.5), style: .continuous)
-                .path(in: rect)
-        }
-
-        // Canonical right-pointing ear (`edge == .left`), mirrored for `.right` for exact symmetry.
-        let rightPointing = makeRightEarPath(in: rect, tabWidth: clampedEar)
-        if edge == .left {
-            return rightPointing
-        }
-        var mirror = CGAffineTransform(translationX: rect.width, y: 0)
-        mirror = mirror.scaledBy(x: -1, y: 1)
-        return rightPointing.applying(mirror)
-    }
-
-    private func makeRightEarPath(in rect: CGRect, tabWidth: CGFloat) -> Path {
-        let w = rect.width
-        let h = rect.height
-        let x0 = max(16, w - tabWidth)
-        let x1 = w
-
-        let bodyR = min(cornerRadius, x0 * 0.45, (h - tabHeight) * 0.35)
-        let earTop = (h - tabHeight) * 0.5
-        let earBottom = earTop + tabHeight
-
-        let cf = min(7.5, tabWidth * 0.44, max(1.5, earTop - bodyR))
-        let or = min(9.0, max(1.5, tabWidth - cf), tabHeight * 0.42)
-
-        var p = Path()
-        p.move(to: CGPoint(x: bodyR, y: 0))
-        p.addLine(to: CGPoint(x: x0 - bodyR, y: 0))
-        p.addArc(
-            center: CGPoint(x: x0 - bodyR, y: bodyR),
-            radius: bodyR,
-            startAngle: .degrees(-90),
-            endAngle: .degrees(0),
-            clockwise: false
-        )
-
-        p.addLine(to: CGPoint(x: x0, y: earTop - cf))
-        p.addArc(
-            center: CGPoint(x: x0 + cf, y: earTop - cf),
-            radius: cf,
-            startAngle: .degrees(180),
-            endAngle: .degrees(90),
-            clockwise: true
-        )
-
-        p.addLine(to: CGPoint(x: x1 - or, y: earTop))
-        p.addArc(
-            center: CGPoint(x: x1 - or, y: earTop + or),
-            radius: or,
-            startAngle: .degrees(-90),
-            endAngle: .degrees(0),
-            clockwise: false
-        )
-
-        p.addLine(to: CGPoint(x: x1, y: earBottom - or))
-        p.addArc(
-            center: CGPoint(x: x1 - or, y: earBottom - or),
-            radius: or,
-            startAngle: .degrees(0),
-            endAngle: .degrees(90),
-            clockwise: false
-        )
-
-        p.addLine(to: CGPoint(x: x0 + cf, y: earBottom))
-        p.addArc(
-            center: CGPoint(x: x0 + cf, y: earBottom + cf),
-            radius: cf,
-            startAngle: .degrees(-90),
-            endAngle: .degrees(-180),
-            clockwise: true
-        )
-
-        p.addLine(to: CGPoint(x: x0, y: h - bodyR))
-        p.addArc(
-            center: CGPoint(x: x0 - bodyR, y: h - bodyR),
-            radius: bodyR,
-            startAngle: .degrees(0),
-            endAngle: .degrees(90),
-            clockwise: false
-        )
-        p.addLine(to: CGPoint(x: bodyR, y: h))
-        p.addArc(
-            center: CGPoint(x: bodyR, y: h - bodyR),
-            radius: bodyR,
-            startAngle: .degrees(90),
-            endAngle: .degrees(180),
-            clockwise: false
-        )
-        p.addLine(to: CGPoint(x: 0, y: bodyR))
-        p.addArc(
-            center: CGPoint(x: bodyR, y: bodyR),
-            radius: bodyR,
-            startAngle: .degrees(180),
-            endAngle: .degrees(270),
-            clockwise: false
-        )
-        p.closeSubpath()
-        return p
     }
 }

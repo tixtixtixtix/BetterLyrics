@@ -3,12 +3,14 @@ import CoreImage
 import Foundation
 import SwiftUI
 
-/// Lightweight off-main-actor fetcher & cache for track artwork, edge-clamped pre-blurred artwork
-/// backdrops, 2-stop vibrant gradient palettes, and explicit-content badges.
+/// Lightweight off-main-actor fetcher & cache for high-res track artwork, Apple Music animated
+/// square album covers (`.mp4` / `.m3u8`), edge-clamped pre-blurred artwork backdrops, 2-stop
+/// vibrant gradient palettes, and explicit-content badges.
 enum TrackMediaExtras {
     struct TrackEnrichment: Sendable {
         let isExplicit: Bool
         let fallbackArtworkURL: URL?
+        let animatedArtworkURL: URL?
     }
 
     struct ResolvedArtwork: @unchecked Sendable {
@@ -16,12 +18,21 @@ enum TrackMediaExtras {
         let blurredImage: NSImage
         let primaryColor: Color
         let secondaryColor: Color
+        let pixelWidth: Int
+        let pixelHeight: Int
+
+        var isLowResolution: Bool {
+            min(pixelWidth, pixelHeight) < 300
+        }
     }
 
     private struct ITunesSearchResponse: Decodable {
         struct Item: Decodable {
             let trackName: String?
             let artistName: String?
+            let collectionName: String?
+            let collectionId: Int?
+            let collectionViewUrl: String?
             let artworkUrl100: String?
             let trackExplicitness: String?
         }
@@ -37,9 +48,13 @@ enum TrackMediaExtras {
         return URLSession(configuration: cfg)
     }()
 
+    private static let browserUserAgent =
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+
     private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private static let cacheLock = NSLock()
     nonisolated(unsafe) private static var enrichmentCache: [String: TrackEnrichment] = [:]
+    nonisolated(unsafe) private static var collectionAnimatedCache: [Int: URL?] = [:]
     nonisolated(unsafe) private static let imageCache: NSCache<NSString, NSImage> = {
         let cache = NSCache<NSString, NSImage>()
         cache.countLimit = 48
@@ -47,14 +62,85 @@ enum TrackMediaExtras {
     }()
     nonisolated(unsafe) private static var resolvedCache: [String: ResolvedArtwork] = [:]
 
-    /// Fetches explicitness and a high-res fallback artwork URL from Apple's public iTunes Search API.
-    static func fetchEnrichment(title: String, artist: String) async -> TrackEnrichment {
+    // MARK: - Artwork URL Quality Upgrading (Kaset / YouTube Music / Spotify / iTunes)
+
+    /// Rewrites low-resolution thumbnail URLs (notably Kaset / YouTube Music's 60×60 or 120×120
+    /// `lh3.googleusercontent.com` thumbnails, YouTube `ytimg.com` low-res frames, Spotify 64/300px
+    /// covers, and 100px iTunes icons) into crisp high-resolution square URLs.
+    static func upgradeArtworkURL(_ url: URL, targetDimension: Int = 1000) -> URL {
+        let raw = url.absoluteString
+        let host = (url.host ?? "").lowercased()
+
+        // 1. YouTube Music / Google Photos (`lh3.googleusercontent.com`, `yt3.ggpht.com`, etc.)
+        if host.contains("googleusercontent.com") || host.contains("ggpht.com") {
+            // Replace `=w60-h60-l90-rj`, `=w120-h120-p-l90-rj`, `=w226-h226-l90-rj`, etc.
+            if let range = raw.range(of: #"=w\d+-h\d+[^&\s]*"#, options: .regularExpression) {
+                let suffix = raw[range]
+                let hasCrop = suffix.contains("-p-") || suffix.contains("-c")
+                let replacement = hasCrop
+                    ? "=w\(targetDimension)-h\(targetDimension)-p-l90-rj"
+                    : "=w\(targetDimension)-h\(targetDimension)-l90-rj"
+                var upgraded = raw
+                upgraded.replaceSubrange(range, with: replacement)
+                if let out = URL(string: upgraded) { return out }
+            }
+            // Replace `=s60`, `=s120-c`, `=s240-c-k-c0x00ffffff-no-rj`, etc.
+            if let range = raw.range(of: #"=s\d+[^&\s]*"#, options: .regularExpression) {
+                var upgraded = raw
+                upgraded.replaceSubrange(range, with: "=s\(targetDimension)")
+                if let out = URL(string: upgraded) { return out }
+            }
+            // Bare googleusercontent asset without explicit sizing suffix.
+            if !raw.contains("=") && !raw.contains("?"),
+               let out = URL(string: "\(raw)=w\(targetDimension)-h\(targetDimension)-l90-rj") {
+                return out
+            }
+        }
+
+        // 2. YouTube video thumbnails (`i.ytimg.com/vi/<id>/default.jpg` etc.)
+        if host.contains("ytimg.com") {
+            for low in ["/default.jpg", "/mqdefault.jpg", "/hqdefault.jpg"] {
+                if raw.contains(low),
+                   let out = URL(string: raw.replacingOccurrences(of: low, with: "/maxresdefault.jpg")) {
+                    return out
+                }
+            }
+        }
+
+        // 3. Spotify CDN (`i.scdn.co/image/ab67616d00004851...` 64px / `00001e02` 300px → `0000b273` 640px)
+        if host.contains("scdn.co") {
+            let upgraded = raw
+                .replacingOccurrences(of: "ab67616d00004851", with: "ab67616d0000b273")
+                .replacingOccurrences(of: "ab67616d00001e02", with: "ab67616d0000b273")
+            if upgraded != raw, let out = URL(string: upgraded) {
+                return out
+            }
+        }
+
+        // 4. Apple / iTunes CDN (`100x100bb` → `<dim>x<dim>bb`)
+        if host.contains("mzstatic.com") {
+            if let range = raw.range(of: #"/\d+x\d+bb"#, options: .regularExpression) {
+                var upgraded = raw
+                upgraded.replaceSubrange(range, with: "/\(targetDimension)x\(targetDimension)bb")
+                if let out = URL(string: upgraded) { return out }
+            }
+        }
+
+        return url
+    }
+
+    // MARK: - iTunes Metadata + Apple Music Animated Album Cover Fetching
+
+    /// Fetches explicitness, high-res 1000×1000 fallback artwork, and Apple Music's official square
+    /// animated album cover video (when the album has motion artwork on `music.apple.com`).
+    static func fetchEnrichment(title: String, artist: String, album: String = "") async -> TrackEnrichment {
         let cleanTitle = cleanMediaText(title)
         let cleanArtist = cleanMediaText(artist)
+        let cleanAlbum = cleanMediaText(album)
         guard !cleanTitle.isEmpty else {
-            return TrackEnrichment(isExplicit: false, fallbackArtworkURL: nil)
+            return TrackEnrichment(isExplicit: false, fallbackArtworkURL: nil, animatedArtworkURL: nil)
         }
-        let key = "\(cleanTitle.lowercased())|\(cleanArtist.lowercased())"
+        let key = "\(cleanTitle.lowercased())|\(cleanArtist.lowercased())|\(cleanAlbum.lowercased())"
         if let hit = cachedEnrichment(for: key) {
             return hit
         }
@@ -65,43 +151,243 @@ enum TrackMediaExtras {
             URLQueryItem(name: "term", value: query),
             URLQueryItem(name: "media", value: "music"),
             URLQueryItem(name: "entity", value: "song"),
-            URLQueryItem(name: "limit", value: "6"),
+            URLQueryItem(name: "limit", value: "10"),
         ]
         guard let url = components?.url else {
-            return TrackEnrichment(isExplicit: false, fallbackArtworkURL: nil)
+            return TrackEnrichment(isExplicit: false, fallbackArtworkURL: nil, animatedArtworkURL: nil)
         }
 
         do {
             let (data, response) = try await session.data(from: url)
             guard (response as? HTTPURLResponse)?.statusCode == 200 else {
-                return TrackEnrichment(isExplicit: false, fallbackArtworkURL: nil)
+                return TrackEnrichment(isExplicit: false, fallbackArtworkURL: nil, animatedArtworkURL: nil)
             }
             let decoded = try JSONDecoder().decode(ITunesSearchResponse.self, from: data)
             let normTitle = normalizeMatch(cleanTitle)
             let normArtist = normalizeMatch(cleanArtist)
+            let normAlbum = normalizeMatch(cleanAlbum)
+            let titleHasQualifier = hasVariantQualifier(normTitle)
 
-            let best = decoded.results.first { item in
+            let scored: [(score: Int, item: ITunesSearchResponse.Item)] = decoded.results.map { item in
                 let t = normalizeMatch(cleanMediaText(item.trackName ?? ""))
                 let a = normalizeMatch(cleanMediaText(item.artistName ?? ""))
-                let titleMatches = t == normTitle || t.contains(normTitle) || normTitle.contains(t)
-                let artistMatches = normArtist.isEmpty || a == normArtist || a.contains(normArtist) || normArtist.contains(a)
-                return titleMatches && artistMatches
-            } ?? decoded.results.first
+                let c = normalizeMatch(cleanMediaText(item.collectionName ?? ""))
+                var score = 0
+                if t == normTitle {
+                    score += 55
+                } else if !normTitle.isEmpty && (t.contains(normTitle) || normTitle.contains(t)) {
+                    score += 28
+                }
+                if !normArtist.isEmpty {
+                    if a == normArtist {
+                        score += 35
+                    } else if a.contains(normArtist) || normArtist.contains(a) {
+                        score += 22
+                    }
+                }
+                if !normAlbum.isEmpty {
+                    if c == normAlbum {
+                        score += 45
+                    } else if c.contains(normAlbum) || normAlbum.contains(c) {
+                        score += 28
+                    }
+                }
+                if !titleHasQualifier && hasVariantQualifier(t) {
+                    score -= 42
+                }
+                if !c.contains("single") && !c.isEmpty {
+                    // Albums are far more likely than standalone singles to carry motion artwork.
+                    score += 6
+                }
+                return (score, item)
+            }.sorted { $0.score > $1.score }
 
+            let best = scored.first?.item
             let explicit = (best?.trackExplicitness?.lowercased() == "explicit")
             let artURL: URL? = best?.artworkUrl100.flatMap { raw in
                 let hiRes = raw
-                    .replacingOccurrences(of: "100x100bb", with: "600x600bb")
-                    .replacingOccurrences(of: "100x100", with: "600x600")
+                    .replacingOccurrences(of: "100x100bb", with: "1000x1000bb")
+                    .replacingOccurrences(of: "100x100", with: "1000x1000")
                 return URL(string: hiRes) ?? URL(string: raw)
             }
-            let result = TrackEnrichment(isExplicit: explicit, fallbackArtworkURL: artURL)
+
+            // Try up to 2 top distinct matching album pages for Apple Music square motion artwork.
+            var animatedURL: URL?
+            var seenCollectionIDs: Set<Int> = []
+            for entry in scored where entry.score >= 30 {
+                guard let cid = entry.item.collectionId,
+                      let viewURL = entry.item.collectionViewUrl,
+                      seenCollectionIDs.insert(cid).inserted else {
+                    continue
+                }
+                if let resolvedMotion = await fetchAnimatedArtworkURL(collectionID: cid, collectionViewURL: viewURL) {
+                    animatedURL = resolvedMotion
+                    break
+                }
+                if seenCollectionIDs.count >= 2 { break }
+            }
+
+            let result = TrackEnrichment(
+                isExplicit: explicit,
+                fallbackArtworkURL: artURL,
+                animatedArtworkURL: animatedURL
+            )
             storeEnrichment(result, for: key)
             return result
         } catch {
-            return TrackEnrichment(isExplicit: false, fallbackArtworkURL: nil)
+            return TrackEnrichment(isExplicit: false, fallbackArtworkURL: nil, animatedArtworkURL: nil)
         }
     }
+
+    private static func fetchAnimatedArtworkURL(collectionID: Int, collectionViewURL: String) async -> URL? {
+        if let cached = cachedCollectionAnimated(for: collectionID) {
+            return cached
+        }
+        // Strip `?i=...` so we fetch the canonical album page directly.
+        let cleanPageString = collectionViewURL.components(separatedBy: "?").first ?? collectionViewURL
+        guard let pageURL = URL(string: cleanPageString) else {
+            storeCollectionAnimated(nil, for: collectionID)
+            return nil
+        }
+
+        var request = URLRequest(url: pageURL)
+        request.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard (response as? HTTPURLResponse)?.statusCode == 200,
+                  let html = String(data: data, encoding: .utf8) else {
+                storeCollectionAnimated(nil, for: collectionID)
+                return nil
+            }
+
+            guard let masterM3U8 = extractSquareMotionM3U8(from: html) else {
+                storeCollectionAnimated(nil, for: collectionID)
+                return nil
+            }
+
+            // Resolve a crisp hardware-friendly 768×768 or 960×960 direct MP4 loop (seamless in
+            // AVPlayerLooper with minimal bandwidth/GPU decode), falling back to the master `.m3u8`.
+            let finalURL = await resolveOptimalLoopURL(fromMasterM3U8: masterM3U8) ?? masterM3U8
+            storeCollectionAnimated(finalURL, for: collectionID)
+            return finalURL
+        } catch {
+            return nil
+        }
+    }
+
+    private static func extractSquareMotionM3U8(from html: String) -> URL? {
+        let patterns = [
+            #"<amp-ambient-video[^>]+src="(https://mvod\.itunes\.apple\.com/[^"]+\.m3u8)""#,
+            #""motionDetailSquare"[\s\S]{0,600}?"video"\s*:\s*"(https://mvod\.itunes\.apple\.com/[^"]+\.m3u8)""#,
+            #""motionSquareVideo1x1"[\s\S]{0,600}?"video"\s*:\s*"(https://mvod\.itunes\.apple\.com/[^"]+\.m3u8)""#,
+        ]
+        for pattern in patterns {
+            if let regex = try? NSRegularExpression(pattern: pattern, options: []),
+               let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+               match.numberOfRanges >= 2,
+               let range = Range(match.range(at: 1), in: html) {
+                let raw = String(html[range]).replacingOccurrences(of: "\\/", with: "/")
+                if let url = URL(string: raw) {
+                    return url
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Parses an Apple Music HLS master playlist to select a sharp ~768–1080px SDR square variant
+    /// and resolves its underlying fMP4 loop file (which loops frame-accurately in `AVPlayerLooper`).
+    private static func resolveOptimalLoopURL(fromMasterM3U8 masterURL: URL) async -> URL? {
+        do {
+            let (data, response) = try await session.data(from: masterURL)
+            guard (response as? HTTPURLResponse)?.statusCode == 200,
+                  let text = String(data: data, encoding: .utf8) else {
+                return nil
+            }
+
+            let lines = text.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }
+            struct Variant {
+                let url: URL
+                let dimension: Int
+                let isHEVC: Bool
+                let bandwidth: Int
+            }
+            var variants: [Variant] = []
+
+            for i in 0..<lines.count {
+                let line = lines[i]
+                guard line.hasPrefix("#EXT-X-STREAM-INF:"), i + 1 < lines.count else { continue }
+                let uriLine = lines[i + 1]
+                guard !uriLine.isEmpty, !uriLine.hasPrefix("#"),
+                      let resolved = URL(string: uriLine, relativeTo: masterURL)?.absoluteURL else {
+                    continue
+                }
+                // Skip trick-play / HDR variants for crisp SDR UI compositing.
+                if uriLine.contains("trickPlay") || line.contains("VIDEO-RANGE=PQ") || line.contains("VIDEO-RANGE=HLG") {
+                    continue
+                }
+                let dim = extractFirstInt(in: line, pattern: #"RESOLUTION=(\d+)x\d+"#)
+                    ?? extractFirstInt(in: uriLine, pattern: #"_(\d+)x\d+_"#)
+                    ?? 0
+                let bw = extractFirstInt(in: line, pattern: #"AVERAGE-BANDWIDTH=(\d+)"#)
+                    ?? extractFirstInt(in: line, pattern: #"BANDWIDTH=(\d+)"#)
+                    ?? 0
+                let isHEVC = line.contains("hvc1")
+                variants.append(Variant(url: resolved, dimension: dim, isHEVC: isHEVC, bandwidth: bw))
+            }
+
+            guard !variants.isEmpty else { return nil }
+
+            // Target 768–1080px square (Retina-sharp at 300–405pt without decoding 4K video);
+            // prefer HEVC (smaller download & native Apple Silicon VideoToolbox decode) at moderate bitrate.
+            let targetDim = 960
+            let chosen = variants.min { lhs, rhs in
+                let lDist = abs(lhs.dimension - targetDim) + (lhs.dimension < 600 ? 400 : 0) + (lhs.dimension > 1200 ? 800 : 0)
+                let rDist = abs(rhs.dimension - targetDim) + (rhs.dimension < 600 ? 400 : 0) + (rhs.dimension > 1200 ? 800 : 0)
+                if lDist != rDist { return lDist < rDist }
+                if lhs.isHEVC != rhs.isHEVC { return lhs.isHEVC }
+                return lhs.bandwidth < rhs.bandwidth
+            }
+            guard let chosen else { return nil }
+
+            // Read the chosen variant playlist to get the single fMP4 URL (`#EXT-X-MAP:URI="..."`).
+            let (vData, vResp) = try await session.data(from: chosen.url)
+            guard (vResp as? HTTPURLResponse)?.statusCode == 200,
+                  let vText = String(data: vData, encoding: .utf8) else {
+                return chosen.url
+            }
+
+            if let regex = try? NSRegularExpression(pattern: #"#EXT-X-MAP:URI="([^"]+\.mp4)""#),
+               let match = regex.firstMatch(in: vText, range: NSRange(vText.startIndex..., in: vText)),
+               match.numberOfRanges >= 2,
+               let r = Range(match.range(at: 1), in: vText),
+               let mp4URL = URL(string: String(vText[r]), relativeTo: chosen.url)?.absoluteURL {
+                return mp4URL
+            }
+            return chosen.url
+        } catch {
+            return nil
+        }
+    }
+
+    private static func extractFirstInt(in string: String, pattern: String) -> Int? {
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: string, range: NSRange(string.startIndex..., in: string)),
+              match.numberOfRanges >= 2,
+              let range = Range(match.range(at: 1), in: string) else {
+            return nil
+        }
+        return Int(string[range])
+    }
+
+    private static func hasVariantQualifier(_ normalized: String) -> Bool {
+        let tokens = ["remix", "live", "instrumental", "karaoke", "sped up", "slowed", "acoustic", "8d", "cover"]
+        return tokens.contains { normalized.contains($0) }
+    }
+
+    // MARK: - Image Loading & Resolution
 
     static func loadImage(from url: URL) async -> NSImage? {
         let key = url.absoluteString as NSString
@@ -147,13 +433,18 @@ enum TrackMediaExtras {
     }
 
     static func buildResolvedArtwork(from image: NSImage) -> ResolvedArtwork {
+        let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        let pxW = cg?.width ?? Int(image.size.width)
+        let pxH = cg?.height ?? Int(image.size.height)
         let (primary, secondary) = extractVibrantGradientColors(from: image)
         let blurred = makeEdgeClampedBlurredArtwork(from: image) ?? image
         return ResolvedArtwork(
             image: image,
             blurredImage: blurred,
             primaryColor: primary,
-            secondaryColor: secondary
+            secondaryColor: secondary,
+            pixelWidth: pxW,
+            pixelHeight: pxH
         )
     }
 
@@ -176,7 +467,6 @@ enum TrackMediaExtras {
             return nil
         }
         ctx.interpolationQuality = .medium
-        // Aspect-fill into the square so blurred art has zero empty bars.
         let srcW = CGFloat(cgImage.width)
         let srcH = CGFloat(cgImage.height)
         let scale = max(CGFloat(dimension) / max(1, srcW), CGFloat(dimension) / max(1, srcH))
@@ -288,7 +578,6 @@ enum TrackMediaExtras {
             let pB = first.bSum / first.weight
             let primary = liftForDarkSurface(r: pR, g: pG, b: pB)
 
-            // Pick a distinct secondary hue bin at least 2 bins (~40°) away if vibrant enough.
             if let second = sorted.dropFirst().first(where: { b in
                 let dist = min(abs(b.index - first.index), 18 - abs(b.index - first.index))
                 return dist >= 2 && b.weight > first.weight * 0.14
@@ -346,6 +635,18 @@ enum TrackMediaExtras {
         cacheLock.lock(); defer { cacheLock.unlock() }
         if enrichmentCache.count > 120 { enrichmentCache.removeAll(keepingCapacity: true) }
         enrichmentCache[key] = value
+    }
+
+    private static func cachedCollectionAnimated(for id: Int) -> URL?? {
+        cacheLock.lock(); defer { cacheLock.unlock() }
+        guard let hit = collectionAnimatedCache[id] else { return nil }
+        return .some(hit)
+    }
+
+    private static func storeCollectionAnimated(_ value: URL?, for id: Int) {
+        cacheLock.lock(); defer { cacheLock.unlock() }
+        if collectionAnimatedCache.count > 120 { collectionAnimatedCache.removeAll(keepingCapacity: true) }
+        collectionAnimatedCache[id] = value
     }
 
     private static func cachedImage(for key: NSString) -> NSImage? {

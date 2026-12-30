@@ -152,6 +152,67 @@ struct MediaSnapshot: Sendable, Equatable {
     let receivedAt: Date
 }
 
+/// User-configurable lyric font weight controlled by the Settings slider.
+public enum LyricFontWeightOption: Int, CaseIterable, Codable, Hashable, Sendable, Identifiable {
+    case regular = 0
+    case medium = 1
+    case semibold = 2
+    case bold = 3
+    case heavy = 4
+
+    public var id: Int { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .regular: return "Regular"
+        case .medium: return "Medium"
+        case .semibold: return "Semibold"
+        case .bold: return "Bold"
+        case .heavy: return "Heavy"
+        }
+    }
+
+    public var nsFontWeight: NSFont.Weight {
+        switch self {
+        case .regular: return .regular
+        case .medium: return .medium
+        case .semibold: return .semibold
+        case .bold: return .bold
+        case .heavy: return .heavy
+        }
+    }
+
+    public var swiftUIWeight: Font.Weight {
+        switch self {
+        case .regular: return .regular
+        case .medium: return .medium
+        case .semibold: return .semibold
+        case .bold: return .bold
+        case .heavy: return .heavy
+        }
+    }
+
+    public var bgNSFontWeight: NSFont.Weight {
+        switch self {
+        case .regular: return .regular
+        case .medium: return .regular
+        case .semibold: return .medium
+        case .bold: return .semibold
+        case .heavy: return .bold
+        }
+    }
+
+    public var bgSwiftUIWeight: Font.Weight {
+        switch self {
+        case .regular: return .regular
+        case .medium: return .regular
+        case .semibold: return .medium
+        case .bold: return .semibold
+        case .heavy: return .bold
+        }
+    }
+}
+
 /// Isolated playback and lyrics state model.
 /// High-frequency clock properties (`position`, `moment`) are `@ObservationIgnored` so 60–120 fps
 /// `TimelineView` renders read them without triggering SwiftUI view-tree invalidations.
@@ -178,6 +239,8 @@ public final class LyricsPlaybackModel {
     }
     /// Pre-blurred edge-clamped artwork computed once per track in CoreImage (100% opaque edges, 0% live blur CPU).
     public var artworkBlurredImage: NSImage?
+    /// Official Apple Music square animated album cover video URL (`.mp4` / `.m3u8`), when available.
+    public var artworkVideoURL: URL?
     public var artworkAccentColor: Color = LyricsPlaybackModel.defaultAccentColor
     public var artworkSecondaryColor: Color = LyricsPlaybackModel.defaultSecondaryAccentColor
     public var upNextQueue: [QueueTrackItem] = []
@@ -185,6 +248,7 @@ public final class LyricsPlaybackModel {
     public var lyrics: LyricsState = .idle {
         didSet { lyricsRevision &+= 1 }
     }
+    public var lyricFontWeight: LyricFontWeightOption = .semibold
     public var permissionDeniedSources: Set<MediaSourceApp> = []
 
     /// Monotonic counter incremented whenever `lyrics` changes (avoids string-key hashing on hot paths).
