@@ -1,5 +1,8 @@
 # Better Lyrics
 
+> [!NOTE]
+> **AI Disclosure:** This project is built with AI assistance. Code and documentation are developed using AI tools under human direction and testing.
+
 Expanded multi-line word-synced lyrics for Droppy's shelf and a resizable floating Picture-in-Picture pop-out window.
 
 A Droplet for [Droppy](https://getdroppy.app), built with [DroppyKit](https://getdroppy.app/docs/droppykit).
@@ -19,19 +22,19 @@ A Droplet for [Droppy](https://getdroppy.app), built with [DroppyKit](https://ge
 
 1. Download `BetterLyrics.droplet.zip` from [Releases](https://github.com/tixtixtixtix/BetterLyrics/releases/latest) and unzip it.
 2. Drop `BetterLyrics.droplet` into **Droppy Settings → Droplet Store → Local droplets** (requires Droppy 17.0 or later).
-3. Add **Better Lyrics** to your shelf from the widget picker, start playing a track in **Apple Music**, **Spotify**, or **Kaset**, and grant Automation access when macOS prompts.
+3. Add **Better Lyrics** to your shelf from the widget picker, start playing a track in **Apple Music**, **Spotify**, **Kaset**, or **KasetPlus**, and grant Automation access when macOS prompts.
 
 ## Settings
 
 - **Keep shelf open while playing.** Holds Droppy's shelf open while Better Lyrics is visible and music is actively playing.
 - **Float pop-out window on top.** Keeps the pop-out lyrics window above other application windows.
-- **Sources.** Choose whether Better Lyrics observes Apple Music, Spotify, and Kaset.
+- **Sources.** Choose whether Better Lyrics observes Apple Music, Spotify, Kaset, and KasetPlus.
 - **Credits.** Direct links to every lyrics provider's website and repository.
 
 ## Privacy
 
-- **Network (`network-client`).** Sends only the active song title, artist, album, duration, and (for Kaset) YouTube video ID to `unison.betterlyrics.org`, `api.betterlyrics.org`, `lyrics-api.boidu.dev`, `lyricsplus.binimum.org`, and `lrclib.net` to look up lyrics.
-- **Automation (`apple-events`).** Queries running music players (Apple Music, Spotify, and Kaset) for active track metadata and playback position, and sends seek commands when you click a lyric line.
+- **Network (`network-client`).** Sends only the active song title, artist, album, duration, and (for Kaset / KasetPlus) YouTube video ID to `unison.betterlyrics.org`, `api.betterlyrics.org`, `lyrics-api.boidu.dev`, `lyricsplus.binimum.org`, and `lrclib.net` to look up lyrics.
+- **Automation (`apple-events`).** Queries running music players (Apple Music, Spotify, Kaset, and KasetPlus) for active track metadata and playback position, and sends seek commands when you click a lyric line.
 - **Shelf (`shelf-read`, `shelf-write`).** Pauses polling and animations whenever the shelf is closed, and optionally holds the shelf open while watching lyrics.
 - **Shortcuts (`global-shortcuts`).** Registers an optional shortcut to toggle the pop-out lyrics window.
 - No personal data is stored outside Droppy's droplet preferences, and no telemetry or analytics are collected.

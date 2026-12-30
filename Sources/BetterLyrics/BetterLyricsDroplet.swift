@@ -25,6 +25,8 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
 
     private static let holdShelfPrefKey = "holdShelfWhilePlaying"
     private static let popOutFloatPrefKey = "popOutAlwaysOnTop"
+    static let popOutWasOpenPrefKey = "popout.wasOpen"
+    static let popOutFramePrefKey = "popout.frame"
 
     var host: DropletHost?
     public let controller = LyricsController()
@@ -54,6 +56,9 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
 
         prefObserver = host.preferences.didChange.sink { [weak self] key in
             guard let self else { return }
+            if key == Self.popOutFramePrefKey || key == Self.popOutWasOpenPrefKey {
+                return
+            }
             if key == Self.popOutFloatPrefKey {
                 self.popOutController?.updateFloatingPreference(self.popOutAlwaysOnTop)
             }
@@ -69,13 +74,21 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
             self?.togglePopOutWindow()
         }
 
+        if host.preferences.value(forKey: Self.popOutWasOpenPrefKey, default: false) {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.host != nil else { return }
+                self.popOutController?.open(makeKey: false)
+            }
+        }
+
         host.log.info("Better Lyrics activated")
     }
 
     public func deactivate() {
         prefObserver?.cancel()
         prefObserver = nil
-        popOutController?.close()
+        // Preserve `popout.wasOpen` on shutdown/restart so the pop-out restores automatically on relaunch.
+        popOutController?.teardownForDeactivate()
         popOutController = nil
         controller.onDiscreteStateChange = nil
         controller.detach()
@@ -252,7 +265,7 @@ extension BetterLyricsDroplet: SettingsPaneProviding {
         [
             SettingsSearchEntry(title: "Keep shelf open while playing", keywords: ["lyrics", "shelf", "hold", "pin"]),
             SettingsSearchEntry(title: "Float pop-out window on top", keywords: ["lyrics", "window", "pop out", "float"]),
-            SettingsSearchEntry(title: "Sources", keywords: ["apple music", "spotify", "kaset", "lyrics"]),
+            SettingsSearchEntry(title: "Sources", keywords: ["apple music", "spotify", "kaset", "kasetplus", "lyrics"]),
             SettingsSearchEntry(title: "Credits", keywords: ["unison", "better lyrics", "lyricsplus", "lrclib", "providers", "attribution"]),
         ]
     }

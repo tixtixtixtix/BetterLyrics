@@ -1,9 +1,9 @@
 {
   "id": "better-lyrics",
   "name": "Better Lyrics",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "summary": "Expanded word-synced lyrics on your shelf and pop-out window",
-  "description": "Better Lyrics brings an expanded multi-line word-synced lyrics stage to Droppy's shelf and a resizable pop-out window.\n\nPowered by Better Lyrics (Unison and public API) with LRCLib fallback, it renders smooth word-by-word phrase sweeps, bracket-stripped background vocals, left-and-right multi-singer duet alignment, true overlapping-line unblur, manual trackpad browsing with automatic return, and tap-to-seek for Apple Music, Spotify, and Kaset.",
+  "description": "Better Lyrics brings an expanded multi-line word-synced lyrics stage to Droppy's shelf and a resizable pop-out window.\n\nPowered by Unison, Better Lyrics, LyricsPlus, and LRCLIB, it renders smooth GPU-accelerated word-by-word phrase sweeps, bracket-stripped background vocals, left-and-right multi-singer duet alignment, true overlapping-line unblur, manual trackpad browsing with automatic return, and tap-to-seek for Apple Music, Spotify, Kaset, and KasetPlus.",
   "category": "Media",
   "kit": {
     "abi": 1,
@@ -19,7 +19,7 @@
   ],
   "capabilityReasons": {
     "network-client": "Fetches synced and plain lyrics from Better Lyrics and LRCLib.",
-    "apple-events": "Reads live playback position and supports tap-to-seek in Apple Music, Spotify, and Kaset.",
+    "apple-events": "Reads live playback position and supports tap-to-seek in Apple Music, Spotify, Kaset, and KasetPlus.",
     "shelf-read": "Pauses playback polling and lyric animations while the shelf is closed.",
     "shelf-write": "Optionally holds the shelf open while you watch synced lyrics.",
     "global-shortcuts": "Lets you toggle the pop-out lyrics window from anywhere."

@@ -106,7 +106,7 @@ struct BetterLyricsSettingsPane: View {
             return "Reads live playback position and supports tap-to-seek."
         case .spotify:
             return "Reads live playback position and supports tap-to-seek."
-        case .kaset:
+        case .kaset, .kasetPlus:
             return "Reads YouTube Music playback with exact video ID matching."
         }
     }

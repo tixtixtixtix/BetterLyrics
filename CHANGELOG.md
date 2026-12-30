@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.0.1] - 2026-12-30
+
+- Added support for both **Kaset** (`com.sertacozercan.Kaset`) and **KasetPlus** (`com.sertacozercan.KasetPlus`) by targeting each player's main process PID directly (resolving `-1712` Apple Event timeouts), allowing macOS's one-time Automation prompt on first query, reading top-level track duration when `currentTrack.duration` is `0`, skipping ads (`isAd`), and using sub-second clock sync for floating-point positions.
+- Preserved the pop-out lyrics window's open state across Droppy restarts so it automatically reopens at its saved position and size on relaunch unless explicitly closed.
+
 ## [1.0.0] - 2026-12-30
 
 - Added an expanded multi-line word-synced lyrics widget for Droppy's shelf in both solo and paired layouts, matching Now Playing height and collapsing cleanly on paired shelves when no lyrics are available.

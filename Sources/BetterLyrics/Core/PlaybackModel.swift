@@ -14,6 +14,7 @@ public enum MediaSourceApp: String, CaseIterable, Codable, Sendable, Identifiabl
     case music
     case spotify
     case kaset
+    case kasetPlus
 
     public var id: String { rawValue }
 
@@ -22,6 +23,7 @@ public enum MediaSourceApp: String, CaseIterable, Codable, Sendable, Identifiabl
         case .music: return "Apple Music"
         case .spotify: return "Spotify"
         case .kaset: return "Kaset"
+        case .kasetPlus: return "KasetPlus"
         }
     }
 
@@ -29,7 +31,17 @@ public enum MediaSourceApp: String, CaseIterable, Codable, Sendable, Identifiabl
         switch self {
         case .music: return "com.apple.Music"
         case .spotify: return "com.spotify.client"
-        case .kaset: return "com.popcornfuzzy.Kaset"
+        case .kaset: return "com.sertacozercan.Kaset"
+        case .kasetPlus: return "com.sertacozercan.KasetPlus"
+        }
+    }
+
+    /// All supported bundle identifiers for this player (regular Kaset plus legacy fork ID).
+    public var bundleIdentifiers: [String] {
+        switch self {
+        case .kaset: return ["com.sertacozercan.Kaset", "com.popcornfuzzy.Kaset"]
+        case .kasetPlus: return ["com.sertacozercan.KasetPlus"]
+        default: return [bundleIdentifier]
         }
     }
 
@@ -40,13 +52,18 @@ public enum MediaSourceApp: String, CaseIterable, Codable, Sendable, Identifiabl
     public var supportsSeek: Bool {
         switch self {
         case .music, .spotify: return true
-        case .kaset: return false
+        case .kaset, .kasetPlus: return false
         }
     }
 
-    /// Kaset reports integer-second playback positions; Music and Spotify report sub-second doubles.
+    /// Whether the player pushes DistributedNotifications on track/play/pause changes.
+    public var sendsDistributedNotifications: Bool {
+        self == .music || self == .spotify
+    }
+
+    /// Music, Spotify, Kaset, and KasetPlus all report sub-second floating-point playback positions.
     public var reportsQuantizedSeconds: Bool {
-        self == .kaset
+        false
     }
 }
 

@@ -638,7 +638,8 @@ final class PopOutDragController {
 /// drag-off-screen edge stashing.
 @MainActor
 final class PopOutLyricsWindowController: NSObject, NSWindowDelegate {
-    private static let framePrefKey = "popout.frame"
+    private static let framePrefKey = BetterLyricsDroplet.popOutFramePrefKey
+    private static let wasOpenPrefKey = BetterLyricsDroplet.popOutWasOpenPrefKey
     private static let defaultSize = CGSize(width: 360, height: 420)
     /// Small enough to fit comfortably in the empty space beside even a compact macOS Dock.
     private static let minSize = CGSize(width: 160, height: 52)
@@ -740,12 +741,31 @@ final class PopOutLyricsWindowController: NSObject, NSWindowDelegate {
     private let surfaceToken = UUID()
     private var isRegisteredVisible = false
     private var saveFrameWorkItem: DispatchWorkItem?
+    private var isAppTerminating = false
+    private var terminateObserver: NSObjectProtocol?
 
     var isOpen: Bool { window?.isVisible == true }
 
     init(droplet: BetterLyricsDroplet) {
         self.droplet = droplet
         super.init()
+        terminateObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.isAppTerminating = true
+            }
+        }
+    }
+
+    func teardownForDeactivate() {
+        if let terminateObserver {
+            NotificationCenter.default.removeObserver(terminateObserver)
+            self.terminateObserver = nil
+        }
+        close(persistClosed: false)
     }
 
     func toggle() {
@@ -760,11 +780,12 @@ final class PopOutLyricsWindowController: NSObject, NSWindowDelegate {
         }
     }
 
-    func open() {
+    func open(makeKey: Bool = true) {
         guard let droplet else { return }
+        droplet.host?.preferences.setValue(true, forKey: Self.wasOpenPrefKey)
         if let existing = window {
             applyFloatingBehavior(to: existing, alwaysOnTop: droplet.popOutAlwaysOnTop)
-            presentWindow(existing, alwaysOnTop: droplet.popOutAlwaysOnTop)
+            presentWindow(existing, alwaysOnTop: droplet.popOutAlwaysOnTop, makeKey: makeKey)
             if presentationState.stashedEdge != nil {
                 dragController.unstash()
             }
@@ -835,12 +856,15 @@ final class PopOutLyricsWindowController: NSObject, NSWindowDelegate {
         win.contentView = container
 
         window = win
-        presentWindow(win, alwaysOnTop: droplet.popOutAlwaysOnTop)
+        presentWindow(win, alwaysOnTop: droplet.popOutAlwaysOnTop, makeKey: makeKey)
         syncVisibility(true)
         droplet.popOutVisibilityDidChange()
     }
 
-    func close() {
+    func close(persistClosed: Bool = true) {
+        if persistClosed {
+            droplet?.host?.preferences.setValue(false, forKey: Self.wasOpenPrefKey)
+        }
         saveFrameWorkItem?.cancel()
         saveFrameWorkItem = nil
         if let win = window {
@@ -909,7 +933,7 @@ final class PopOutLyricsWindowController: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
-        close()
+        close(persistClosed: !isAppTerminating)
     }
 
     // MARK: - Helpers
@@ -922,8 +946,12 @@ final class PopOutLyricsWindowController: NSObject, NSWindowDelegate {
             : [.moveToActiveSpace, .fullScreenNone, .fullScreenDisallowsTiling, .auxiliary]
     }
 
-    private func presentWindow(_ win: NSWindow, alwaysOnTop: Bool) {
-        win.makeKeyAndOrderFront(nil)
+    private func presentWindow(_ win: NSWindow, alwaysOnTop: Bool, makeKey: Bool = true) {
+        if makeKey {
+            win.makeKeyAndOrderFront(nil)
+        } else {
+            win.orderFront(nil)
+        }
         if alwaysOnTop {
             win.orderFrontRegardless()
         }

@@ -35,11 +35,14 @@ enum AppleEventsMediaBridge {
         let duration: Double?
         let isPlaying: Bool?
         let isPaused: Bool?
+        let isAd: Bool?
         let position: Double?
     }
 
     private static let queue = DispatchQueue(label: "better-lyrics.media-apple-events", qos: .userInitiated)
-    private static let aeTimeout: TimeInterval = 0.75
+    private static let aeTimeout: TimeInterval = 1.2
+    /// Track which sources have already had a chance to present macOS's one-time Automation consent prompt.
+    nonisolated(unsafe) private static var promptedSources: Set<MediaSourceApp> = []
 
     // Apple Event four-character codes shared by Apple Music and Spotify scripting dictionaries.
     private static let propPlayerState: OSType = fourCC("pPlS")
@@ -62,21 +65,25 @@ enum AppleEventsMediaBridge {
         return result
     }
 
-    /// Queries all enabled, currently running sources off the main actor.
-    /// Reuses cached artist/album/duration when the track title hasn't changed, cutting Apple Event IPC in half.
+    /// Queries all enabled, currently running sources off the main actor using each app's exact PID
+    /// (`NSAppleEventDescriptor(processIdentifier:)` avoids LaunchServices bundle-ID misrouting/timeouts
+    /// on multi-process WebKit apps like Kaset and avoids ever launching a quit app).
     static func pollRunningSources(
         enabledSources: [MediaSourceApp],
-        runningBundleIDs: Set<String>,
+        runningPIDs: [MediaSourceApp: pid_t],
         cachedTrack: CachedTrackMetadata? = nil
     ) async -> [MediaSourceApp: QueryOutcome] {
-        let targets = enabledSources.filter { runningBundleIDs.contains($0.bundleIdentifier) }
+        let targets: [(MediaSourceApp, pid_t)] = enabledSources.compactMap { source in
+            guard let pid = runningPIDs[source] else { return nil }
+            return (source, pid)
+        }
         guard !targets.isEmpty else { return [:] }
         return await withCheckedContinuation { continuation in
             queue.async {
                 var results: [MediaSourceApp: QueryOutcome] = [:]
-                for source in targets {
+                for (source, pid) in targets {
                     let cachedForSource = (cachedTrack?.source == source) ? cachedTrack : nil
-                    results[source] = querySync(source, cached: cachedForSource)
+                    results[source] = querySync(source, pid: pid, cached: cachedForSource)
                 }
                 continuation.resume(returning: results)
             }
@@ -85,12 +92,13 @@ enum AppleEventsMediaBridge {
 
     /// Sends a seek command (`set player position to seconds`) to a supported player off the main actor.
     /// Returns `nil` on success, or an OSStatus error code when the player rejects or fails the Apple Event.
-    static func seek(source: MediaSourceApp, to seconds: Double) async -> Int32? {
+    static func seek(source: MediaSourceApp, pid: pid_t?, to seconds: Double) async -> Int32? {
         guard source.supportsSeek, seconds.isFinite else { return -1 }
         let clamped = max(0, seconds)
         return await withCheckedContinuation { continuation in
             queue.async {
-                let target = NSAppleEventDescriptor(bundleIdentifier: source.bundleIdentifier)
+                let target = pid.map { NSAppleEventDescriptor(processIdentifier: $0) }
+                    ?? NSAppleEventDescriptor(bundleIdentifier: source.bundleIdentifier)
                 let specifier = propertySpecifier(code: propPlayerPosition, container: .null())
                 let event = NSAppleEventDescriptor.appleEvent(
                     withEventClass: AEEventClass(kAECoreSuite),
@@ -117,20 +125,21 @@ enum AppleEventsMediaBridge {
 
     // MARK: - Per-app AE queries (always called on `queue`)
 
-    private static func querySync(_ source: MediaSourceApp, cached: CachedTrackMetadata?) -> QueryOutcome {
+    private static func querySync(_ source: MediaSourceApp, pid: pid_t, cached: CachedTrackMetadata?) -> QueryOutcome {
+        let allowPrompt = promptedSources.insert(source).inserted
         switch source {
-        case .kaset:
-            return queryKaset()
+        case .kaset, .kasetPlus:
+            return queryKaset(source: source, pid: pid, allowPrompt: allowPrompt)
         case .music:
-            return queryStandardPlayer(source: .music, durationInMilliseconds: false, cached: cached)
+            return queryStandardPlayer(source: .music, pid: pid, durationInMilliseconds: false, cached: cached, allowPrompt: allowPrompt)
         case .spotify:
-            return queryStandardPlayer(source: .spotify, durationInMilliseconds: true, cached: cached)
+            return queryStandardPlayer(source: .spotify, pid: pid, durationInMilliseconds: true, cached: cached, allowPrompt: allowPrompt)
         }
     }
 
-    private static func queryKaset() -> QueryOutcome {
+    private static func queryKaset(source: MediaSourceApp, pid: pid_t, allowPrompt: Bool) -> QueryOutcome {
         let sentAt = Date.now
-        let target = NSAppleEventDescriptor(bundleIdentifier: MediaSourceApp.kaset.bundleIdentifier)
+        let target = NSAppleEventDescriptor(processIdentifier: pid)
         let event = NSAppleEventDescriptor.appleEvent(
             withEventClass: kasetEventClass,
             eventID: kasetInfoEventID,
@@ -139,7 +148,8 @@ enum AppleEventsMediaBridge {
             transactionID: AETransactionID(kAnyTransactionID)
         )
         do {
-            let reply = try event.sendEvent(options: [.waitForReply, .neverInteract], timeout: aeTimeout)
+            let options: NSAppleEventDescriptor.SendOptions = allowPrompt ? [.waitForReply] : [.waitForReply, .neverInteract]
+            let reply = try event.sendEvent(options: options, timeout: allowPrompt ? 8.0 : aeTimeout)
             let receivedAt = Date.now
             if let errDesc = reply.forKeyword(AEKeyword(keyErrorNumber)), errDesc.int32Value != 0 {
                 return classifyAEError(NSError(domain: NSOSStatusErrorDomain, code: Int(errDesc.int32Value)))
@@ -149,18 +159,22 @@ enum AppleEventsMediaBridge {
                   let payload = try? JSONDecoder().decode(KasetInfoPayload.self, from: data) else {
                 return .idle
             }
+            if payload.isAd == true { return .idle }
             let title = payload.currentTrack?.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             guard !title.isEmpty else { return .idle }
             let artist = payload.currentTrack?.artist?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let album = payload.currentTrack?.album?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let rawDuration = payload.currentTrack?.duration ?? payload.duration ?? 0
+            // Kaset reports `currentTrack.duration == 0` and puts the real track duration on top-level `duration`.
+            let trackDur = payload.currentTrack?.duration ?? 0
+            let topDur = payload.duration ?? 0
+            let rawDuration = (trackDur.isFinite && trackDur > 0) ? trackDur : topDur
             let duration = (rawDuration.isFinite && rawDuration > 0 && rawDuration < 360_000) ? rawDuration : 0
             let elapsed = max(0, payload.position ?? 0)
             let isPlaying = (payload.isPlaying ?? false) && !(payload.isPaused ?? false)
             let rawVideoID = payload.currentTrack?.videoId?.trimmingCharacters(in: .whitespacesAndNewlines)
             let videoID = (rawVideoID?.count == 11) ? rawVideoID : nil
             return .snapshot(MediaSnapshot(
-                source: .kaset,
+                source: source,
                 title: title,
                 artist: artist,
                 album: album,
@@ -180,14 +194,16 @@ enum AppleEventsMediaBridge {
 
     private static func queryStandardPlayer(
         source: MediaSourceApp,
+        pid: pid_t,
         durationInMilliseconds: Bool,
-        cached: CachedTrackMetadata?
+        cached: CachedTrackMetadata?,
+        allowPrompt: Bool
     ) -> QueryOutcome {
-        let target = NSAppleEventDescriptor(bundleIdentifier: source.bundleIdentifier)
+        let target = NSAppleEventDescriptor(processIdentifier: pid)
 
         let stateReply: NSAppleEventDescriptor
         do {
-            stateReply = try getProperty(propPlayerState, of: .null(), target: target)
+            stateReply = try getProperty(propPlayerState, of: .null(), target: target, allowPrompt: allowPrompt)
         } catch let error as NSError {
             return classifyAEError(error)
         }
@@ -267,7 +283,8 @@ enum AppleEventsMediaBridge {
     private static func getProperty(
         _ code: OSType,
         of container: NSAppleEventDescriptor,
-        target: NSAppleEventDescriptor
+        target: NSAppleEventDescriptor,
+        allowPrompt: Bool = false
     ) throws -> NSAppleEventDescriptor {
         let event = NSAppleEventDescriptor.appleEvent(
             withEventClass: AEEventClass(kAECoreSuite),
@@ -277,7 +294,8 @@ enum AppleEventsMediaBridge {
             transactionID: AETransactionID(kAnyTransactionID)
         )
         event.setParam(propertySpecifier(code: code, container: container), forKeyword: AEKeyword(keyDirectObject))
-        let reply = try event.sendEvent(options: [.waitForReply, .neverInteract], timeout: aeTimeout)
+        let options: NSAppleEventDescriptor.SendOptions = allowPrompt ? [.waitForReply] : [.waitForReply, .neverInteract]
+        let reply = try event.sendEvent(options: options, timeout: allowPrompt ? 8.0 : aeTimeout)
         if let errDesc = reply.forKeyword(AEKeyword(keyErrorNumber)), errDesc.int32Value != 0 {
             throw NSError(domain: NSOSStatusErrorDomain, code: Int(errDesc.int32Value))
         }
@@ -476,15 +494,16 @@ public final class LyricsController {
 
         let desiredInterval: TimeInterval
         if song.hasTrack && song.isPlaying {
-            if song.sourceApp?.reportsQuantizedSeconds == true {
-                desiredInterval = hasClockLock ? 1.0 : 0.4
+            if song.sourceApp?.sendsDistributedNotifications == false {
+                // Kaset does not push DistributedNotifications, so poll cleanly at 1.2s once locked.
+                desiredInterval = hasClockLock ? 1.2 : 0.5
             } else {
                 // Apple Music & Spotify push instant DistributedNotifications on track/play/pause/seek,
                 // so a calm 3s drift heartbeat is plenty once the clock is locked.
                 desiredInterval = hasClockLock ? 3.0 : 0.8
             }
         } else {
-            desiredInterval = (song.sourceApp?.reportsQuantizedSeconds == true) ? 2.5 : 3.5
+            desiredInterval = (song.sourceApp?.sendsDistributedNotifications == false) ? 2.0 : 3.5
         }
 
         if pollTimer == nil || abs(currentPollInterval - desiredInterval) > 0.05 {
@@ -513,14 +532,26 @@ public final class LyricsController {
         song.move(to: clamped, notify: true)
         asked = .now
 
+        let targetPID = Self.runningPID(for: source)
         Task { [weak self] in
-            if let errCode = await AppleEventsMediaBridge.seek(source: source, to: clamped) {
+            if let errCode = await AppleEventsMediaBridge.seek(source: source, pid: targetPID, to: clamped) {
                 await MainActor.run {
                     self?.host?.log.notice("Seek failed for \(source.displayName) (OSStatus \(errCode))")
                 }
             }
         }
         scheduleRecheck()
+    }
+
+    private static func runningPID(for source: MediaSourceApp) -> pid_t? {
+        for bundleID in source.bundleIdentifiers {
+            let apps = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+                .filter { !$0.isTerminated }
+            if let mainApp = apps.first(where: { $0.activationPolicy != .prohibited }) ?? apps.first {
+                return mainApp.processIdentifier
+            }
+        }
+        return nil
     }
 
     public func retryLyrics() {
@@ -538,12 +569,11 @@ public final class LyricsController {
             if let until = deniedBackoffUntil[source], until > now { return false }
             return true
         }
-        // Check only the enabled player bundle IDs rather than enumerating every running macOS process.
-        var runningBundleIDs: Set<String> = []
+        // Resolve the main process PID for each enabled running player directly (never scans all processes).
+        var runningPIDs: [MediaSourceApp: pid_t] = [:]
         for source in enabled {
-            let apps = NSRunningApplication.runningApplications(withBundleIdentifier: source.bundleIdentifier)
-            if apps.contains(where: { !$0.isTerminated }) {
-                runningBundleIDs.insert(source.bundleIdentifier)
+            if let pid = Self.runningPID(for: source) {
+                runningPIDs[source] = pid
             }
         }
         let cachedTrack: AppleEventsMediaBridge.CachedTrackMetadata? = (song.hasTrack && !song.title.isEmpty)
@@ -562,7 +592,7 @@ public final class LyricsController {
         pollTask = Task { [weak self] in
             let results = await AppleEventsMediaBridge.pollRunningSources(
                 enabledSources: enabled,
-                runningBundleIDs: runningBundleIDs,
+                runningPIDs: runningPIDs,
                 cachedTrack: cachedTrack
             )
             await MainActor.run {
