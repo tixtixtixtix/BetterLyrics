@@ -430,8 +430,13 @@ public final class LyricsLayout {
     public let contentWidth: CGFloat
     public let lines: [PlacedLine]
     public let totalHeight: CGFloat
+    public let fontSize: CGFloat
+    public let bgFontSize: CGFloat
+    public let nsFont: NSFont
+    public let bgNSFont: NSFont
 
     public static let fontSize: CGFloat = 19
+    public static let miniPlayerFontScale: CGFloat = 1.16
     public static let tracking: CGFloat = -0.25
     public static let rowGap: CGFloat = 3
     public static let bgFontSize: CGFloat = 13.5
@@ -445,31 +450,27 @@ public final class LyricsLayout {
 
     public static let nsFont: NSFont = .systemFont(ofSize: fontSize, weight: .bold)
     public static let bgNSFont: NSFont = .systemFont(ofSize: bgFontSize, weight: .semibold)
-    private static let mainAttrs: [NSAttributedString.Key: Any] = [.font: nsFont, .kern: tracking]
-    private static let bgAttrs: [NSAttributedString.Key: Any] = [.font: bgNSFont, .kern: bgTracking]
-    private static let mainSpace: CGFloat = (" " as NSString).size(withAttributes: mainAttrs).width
-    private static let bgSpace: CGFloat = (" " as NSString).size(withAttributes: bgAttrs).width
-    private static let mainRowHeight: CGFloat = ceil(nsFont.ascender - nsFont.descender + nsFont.leading)
-    private static let bgRowHeight: CGFloat = ceil(bgNSFont.ascender - bgNSFont.descender + bgNSFont.leading)
 
     private struct RevisionCacheKey: Hashable {
         let revision: Int
         let width: Int
+        let scaleBucket: Int
     }
 
-    // Bounded multi-entry caches so simultaneous shelf widget + pop-out window widths never thrash each other.
+    // Bounded multi-entry caches so simultaneous shelf widget + pop-out + mini player widths never thrash each other.
     private static var cacheOrder: [String] = []
     private static var cacheEntries: [String: LyricsLayout] = [:]
     private static var revCacheOrder: [RevisionCacheKey] = []
     private static var revCacheEntries: [RevisionCacheKey: LyricsLayout] = [:]
 
-    /// Fast zero-allocation cache lookup keyed by monotonic lyrics revision and bucketed width.
-    public static func cached(for lines: [LyricLine], revision: Int, width: CGFloat) -> LyricsLayout {
+    /// Fast zero-allocation cache lookup keyed by monotonic lyrics revision, bucketed width, and font scale.
+    public static func cached(for lines: [LyricLine], revision: Int, width: CGFloat, fontScale: CGFloat = 1.0) -> LyricsLayout {
         let bucketWidth = max(80, width.rounded())
-        let key = RevisionCacheKey(revision: revision, width: Int(bucketWidth))
+        let scaleBucket = Int((fontScale * 100).rounded())
+        let key = RevisionCacheKey(revision: revision, width: Int(bucketWidth), scaleBucket: scaleBucket)
         if let hit = revCacheEntries[key] { return hit }
-        let built = LyricsLayout(lines: lines, width: bucketWidth)
-        if revCacheOrder.count >= 12, let oldest = revCacheOrder.first {
+        let built = LyricsLayout(lines: lines, width: bucketWidth, fontScale: fontScale)
+        if revCacheOrder.count >= 16, let oldest = revCacheOrder.first {
             revCacheOrder.removeFirst()
             revCacheEntries.removeValue(forKey: oldest)
         }
@@ -478,12 +479,13 @@ public final class LyricsLayout {
         return built
     }
 
-    public static func cached(for lines: [LyricLine], width: CGFloat) -> LyricsLayout {
+    public static func cached(for lines: [LyricLine], width: CGFloat, fontScale: CGFloat = 1.0) -> LyricsLayout {
         let bucketWidth = max(80, width.rounded())
-        let key = "\(Int(bucketWidth))|\(lines.count)|\(lines.first?.text ?? "")|\(lines.last?.text ?? "")|\(lines.last?.start ?? 0)"
+        let scaleBucket = Int((fontScale * 100).rounded())
+        let key = "\(Int(bucketWidth))|\(scaleBucket)|\(lines.count)|\(lines.first?.text ?? "")|\(lines.last?.text ?? "")|\(lines.last?.start ?? 0)"
         if let hit = cacheEntries[key] { return hit }
-        let built = LyricsLayout(lines: lines, width: bucketWidth)
-        if cacheOrder.count >= 12, let oldest = cacheOrder.first {
+        let built = LyricsLayout(lines: lines, width: bucketWidth, fontScale: fontScale)
+        if cacheOrder.count >= 16, let oldest = cacheOrder.first {
             cacheOrder.removeFirst()
             cacheEntries.removeValue(forKey: oldest)
         }
@@ -629,15 +631,33 @@ public final class LyricsLayout {
         return result
     }
 
-    private init(lines: [LyricLine], width: CGFloat) {
+    private init(lines: [LyricLine], width: CGFloat, fontScale: CGFloat = 1.0) {
         self.width = width
+        let resolvedFontSize = (Self.fontSize * fontScale).rounded(.toNearestOrAwayFromZero)
+        let resolvedBgFontSize = (Self.bgFontSize * fontScale).rounded(.toNearestOrAwayFromZero)
+        // Mini Player uses crisp semibold typography (`22 pt` main, `16 pt` background);
+        // shelf and pop-out keep the original bold weight.
+        let resolvedMainFont = NSFont.systemFont(ofSize: resolvedFontSize, weight: fontScale > 1.05 ? .semibold : .bold)
+        let resolvedBgFont = NSFont.systemFont(ofSize: resolvedBgFontSize, weight: fontScale > 1.05 ? .medium : .semibold)
+        self.fontSize = resolvedFontSize
+        self.bgFontSize = resolvedBgFontSize
+        self.nsFont = resolvedMainFont
+        self.bgNSFont = resolvedBgFont
+
         let fullWidth = max(60, width - 2 * Self.horizontalPadding)
         self.contentWidth = fullWidth
         let hasMultipleSingers = lines.contains { $0.alignment == .trailing }
         // In duets, give each singer ~86% width so left vs right alignment reads unmistakably even on longer lines.
         let wrapWidth = max(60, (hasMultipleSingers ? floor(fullWidth * 0.86) : fullWidth) - 4)
-        let mainStyle = Self.makeStyle(font: Self.nsFont, tracking: Self.tracking, rowGap: Self.rowGap, space: Self.mainSpace, rowHeight: Self.mainRowHeight)
-        let bgStyle = Self.makeStyle(font: Self.bgNSFont, tracking: Self.bgTracking, rowGap: Self.bgRowGap, space: Self.bgSpace, rowHeight: Self.bgRowHeight)
+
+        let mainAttrs: [NSAttributedString.Key: Any] = [.font: resolvedMainFont, .kern: Self.tracking]
+        let bgAttrs: [NSAttributedString.Key: Any] = [.font: resolvedBgFont, .kern: Self.bgTracking]
+        let mainSpace = (" " as NSString).size(withAttributes: mainAttrs).width
+        let bgSpace = (" " as NSString).size(withAttributes: bgAttrs).width
+        let mainRowHeight = ceil(resolvedMainFont.ascender - resolvedMainFont.descender + resolvedMainFont.leading)
+        let bgRowHeight = ceil(resolvedBgFont.ascender - resolvedBgFont.descender + resolvedBgFont.leading)
+        let mainStyle = Self.makeStyle(font: resolvedMainFont, tracking: Self.tracking, rowGap: Self.rowGap, space: mainSpace, rowHeight: mainRowHeight)
+        let bgStyle = Self.makeStyle(font: resolvedBgFont, tracking: Self.bgTracking, rowGap: Self.bgRowGap, space: bgSpace, rowHeight: bgRowHeight)
 
         var placed: [PlacedLine] = []
         placed.reserveCapacity(lines.count)

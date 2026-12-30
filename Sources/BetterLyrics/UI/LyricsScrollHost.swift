@@ -59,6 +59,7 @@ struct LyricsViewportHost: View {
     let browseState: LyricsBrowseState
     let isOpen: Bool
     let inkBase: Color?
+    let fontScale: CGFloat
     let dragController: PopOutDragController?
     let onRetry: () -> Void
     let onSeek: (Double) -> Void
@@ -75,6 +76,7 @@ struct LyricsViewportHost: View {
         interactionFeedback: LyricsInteractionFeedback? = nil,
         isOpen: Bool,
         inkBase: Color?,
+        fontScale: CGFloat = 1.0,
         dragController: PopOutDragController? = nil,
         onRetry: @escaping () -> Void,
         onSeek: @escaping (Double) -> Void
@@ -84,6 +86,7 @@ struct LyricsViewportHost: View {
         self.externalFeedback = interactionFeedback
         self.isOpen = isOpen
         self.inkBase = inkBase
+        self.fontScale = fontScale
         self.dragController = dragController
         self.onRetry = onRetry
         self.onSeek = onSeek
@@ -105,6 +108,7 @@ struct LyricsViewportHost: View {
                     isOpen: isOpen,
                     viewportSize: size,
                     inkBase: inkBase,
+                    fontScale: fontScale,
                     onRetry: onRetry
                 )
 

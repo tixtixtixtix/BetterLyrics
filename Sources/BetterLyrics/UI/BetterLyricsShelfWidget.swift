@@ -124,6 +124,12 @@ struct BetterLyricsShelfWidget: View {
     private var contextMenuItems: [DropletLiquidMenuItem] {
         [
             DropletLiquidMenuItem(
+                title: droplet.isMiniPlayerOpen ? "Close mini player" : "Open mini player",
+                systemImage: "play.rectangle.fill"
+            ) {
+                droplet.toggleMiniPlayer()
+            },
+            DropletLiquidMenuItem(
                 title: droplet.isPopOutOpen ? "Close pop-out window" : "Open pop-out window",
                 systemImage: "arrow.up.right.square"
             ) {

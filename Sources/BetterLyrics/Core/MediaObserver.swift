@@ -26,10 +26,13 @@ enum AppleEventsMediaBridge {
     private struct KasetInfoPayload: Decodable {
         struct Track: Decodable {
             let name: String?
+            let title: String?
             let artist: String?
             let album: String?
             let duration: Double?
             let videoId: String?
+            let artworkURL: String?
+            let thumbnailURL: String?
         }
         let currentTrack: Track?
         let duration: Double?
@@ -37,6 +40,27 @@ enum AppleEventsMediaBridge {
         let isPaused: Bool?
         let isAd: Bool?
         let position: Double?
+        let likeStatus: String?
+    }
+
+    private struct KasetQueueRawItem: Decodable {
+        let videoId: String?
+        let audioVideoId: String?
+        let title: String?
+        let name: String?
+        let artist: String?
+        let thumbnailURL: String?
+        let artworkURL: String?
+        let isCurrent: Bool?
+        let index: Int?
+    }
+
+    private struct KasetQueuePayload: Decodable {
+        let currentIndex: Int?
+        let items: [KasetQueueRawItem]?
+        let tracks: [KasetQueueRawItem]?
+        let queue: [KasetQueueRawItem]?
+        let entries: [KasetQueueRawItem]?
     }
 
     private static let queue = DispatchQueue(label: "better-lyrics.media-apple-events", qos: .userInitiated)
@@ -48,14 +72,38 @@ enum AppleEventsMediaBridge {
     private static let propPlayerState: OSType = fourCC("pPlS")
     private static let propPlayerPosition: OSType = fourCC("pPos")
     private static let propCurrentTrack: OSType = fourCC("pTrk")
+    private static let propCurrentPlaylist: OSType = fourCC("pPla")
     private static let propName: OSType = fourCC("pnam")
     private static let propArtist: OSType = fourCC("pArt")
     private static let propAlbum: OSType = fourCC("pAlb")
     private static let propDuration: OSType = fourCC("pDur")
+    private static let propIndex: OSType = fourCC("pidx")
+    private static let propFavorited: OSType = fourCC("pLov")
+    private static let propArtworkRawData: OSType = fourCC("pRaw")
+    private static let propSpotifyArtworkURL: OSType = fourCC("aUrl")
+    private static let propSpotifyStarred: OSType = fourCC("spSt")
+    private static let classArtwork: OSType = fourCC("cArt")
+    private static let classTrack: OSType = fourCC("cTrk")
     private static let statePlaying: OSType = fourCC("kPSP")
     private static let statePaused: OSType = fourCC("kPSp")
+    private static let musicEventClass: OSType = fourCC("hook")
+    private static let musicPlayPauseID: OSType = fourCC("PlPs")
+    private static let musicNextID: OSType = fourCC("Next")
+    private static let musicBackID: OSType = fourCC("Back")
+    private static let musicPlayID: OSType = fourCC("Play")
+    private static let spotifyEventClass: OSType = fourCC("spfy")
+    private static let spotifyPlayPauseID: OSType = fourCC("PlPs")
+    private static let spotifyNextID: OSType = fourCC("Next")
+    private static let spotifyPrevID: OSType = fourCC("Prev")
     private static let kasetEventClass: OSType = fourCC("Kast")
     private static let kasetInfoEventID: OSType = fourCC("info")
+    private static let kasetToggleEventID: OSType = fourCC("togg")
+    private static let kasetNextEventID: OSType = fourCC("next")
+    private static let kasetPrevEventID: OSType = fourCC("prev")
+    private static let kasetLikeEventID: OSType = fourCC("like")
+    private static let kasetGetQueueEventID: OSType = fourCC("gque")
+    private static let kasetPlayIndexEventID: OSType = fourCC("plix")
+    private static let kasetRemoveQueueEventID: OSType = fourCC("remq")
 
     private static func fourCC(_ s: String) -> OSType {
         var result: OSType = 0
@@ -123,6 +171,284 @@ enum AppleEventsMediaBridge {
         }
     }
 
+    // MARK: - Transport, Artwork, & Up Next Queue Commands
+
+    static func togglePlayPause(source: MediaSourceApp, pid: pid_t?) async {
+        let (eventClass, eventID): (OSType, OSType)
+        switch source {
+        case .music: (eventClass, eventID) = (musicEventClass, musicPlayPauseID)
+        case .spotify: (eventClass, eventID) = (spotifyEventClass, spotifyPlayPauseID)
+        case .kaset, .kasetPlus: (eventClass, eventID) = (kasetEventClass, kasetToggleEventID)
+        }
+        await sendSimpleCommand(source: source, pid: pid, eventClass: eventClass, eventID: eventID)
+    }
+
+    static func nextTrack(source: MediaSourceApp, pid: pid_t?) async {
+        let (eventClass, eventID): (OSType, OSType)
+        switch source {
+        case .music: (eventClass, eventID) = (musicEventClass, musicNextID)
+        case .spotify: (eventClass, eventID) = (spotifyEventClass, spotifyNextID)
+        case .kaset, .kasetPlus: (eventClass, eventID) = (kasetEventClass, kasetNextEventID)
+        }
+        await sendSimpleCommand(source: source, pid: pid, eventClass: eventClass, eventID: eventID)
+    }
+
+    static func previousTrack(source: MediaSourceApp, pid: pid_t?) async {
+        let (eventClass, eventID): (OSType, OSType)
+        switch source {
+        case .music: (eventClass, eventID) = (musicEventClass, musicBackID)
+        case .spotify: (eventClass, eventID) = (spotifyEventClass, spotifyPrevID)
+        case .kaset, .kasetPlus: (eventClass, eventID) = (kasetEventClass, kasetPrevEventID)
+        }
+        await sendSimpleCommand(source: source, pid: pid, eventClass: eventClass, eventID: eventID)
+    }
+
+    static func toggleLike(source: MediaSourceApp, pid: pid_t?, currentlyLiked: Bool) async -> Bool {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                let target = pid.map { NSAppleEventDescriptor(processIdentifier: $0) }
+                    ?? NSAppleEventDescriptor(bundleIdentifier: source.bundleIdentifier)
+                switch source {
+                case .kaset, .kasetPlus:
+                    let event = NSAppleEventDescriptor.appleEvent(
+                        withEventClass: kasetEventClass,
+                        eventID: kasetLikeEventID,
+                        targetDescriptor: target,
+                        returnID: AEReturnID(kAutoGenerateReturnID),
+                        transactionID: AETransactionID(kAnyTransactionID)
+                    )
+                    _ = try? event.sendEvent(options: [.waitForReply, .neverInteract], timeout: aeTimeout)
+                    continuation.resume(returning: !currentlyLiked)
+                case .music:
+                    let trackSpec = propertySpecifier(code: propCurrentTrack, container: .null())
+                    let favSpec = propertySpecifier(code: propFavorited, container: trackSpec)
+                    let event = NSAppleEventDescriptor.appleEvent(
+                        withEventClass: AEEventClass(kAECoreSuite),
+                        eventID: AEEventID(kAESetData),
+                        targetDescriptor: target,
+                        returnID: AEReturnID(kAutoGenerateReturnID),
+                        transactionID: AETransactionID(kAnyTransactionID)
+                    )
+                    event.setParam(favSpec, forKeyword: AEKeyword(keyDirectObject))
+                    event.setParam(NSAppleEventDescriptor(boolean: !currentlyLiked), forKeyword: AEKeyword(keyAEData))
+                    if let reply = try? event.sendEvent(options: [.waitForReply, .neverInteract], timeout: aeTimeout),
+                       (reply.forKeyword(AEKeyword(keyErrorNumber))?.int32Value ?? 0) == 0 {
+                        continuation.resume(returning: !currentlyLiked)
+                    } else {
+                        continuation.resume(returning: currentlyLiked)
+                    }
+                case .spotify:
+                    continuation.resume(returning: currentlyLiked)
+                }
+            }
+        }
+    }
+
+    /// Fetches raw artwork bytes from Apple Music's `artwork 1 of current track` once per track change.
+    static func fetchAppleMusicArtworkData(pid: pid_t?) async -> Data? {
+        guard let pid else { return nil }
+        return await withCheckedContinuation { continuation in
+            queue.async {
+                let target = NSAppleEventDescriptor(processIdentifier: pid)
+                let trackSpec = propertySpecifier(code: propCurrentTrack, container: .null())
+                let artworkSpec = indexSpecifier(elementClass: classArtwork, index: 1, container: trackSpec)
+                if let desc = try? getProperty(propArtworkRawData, of: artworkSpec, target: target),
+                   !desc.data.isEmpty {
+                    continuation.resume(returning: desc.data)
+                } else {
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+    }
+
+    /// Fetches the active player's upcoming queue off the main actor (called on demand when Mini Player is open).
+    static func fetchUpNextQueue(source: MediaSourceApp, pid: pid_t?) async -> [QueueTrackItem] {
+        guard source.supportsQueue, let pid else { return [] }
+        return await withCheckedContinuation { continuation in
+            queue.async {
+                let target = NSAppleEventDescriptor(processIdentifier: pid)
+                switch source {
+                case .kaset, .kasetPlus:
+                    continuation.resume(returning: fetchKasetQueueSync(target: target))
+                case .music:
+                    continuation.resume(returning: fetchMusicQueueSync(target: target))
+                case .spotify:
+                    continuation.resume(returning: [])
+                }
+            }
+        }
+    }
+
+    /// Jumps directly to a queued track (1-based index in Kaset/KasetPlus queue or Apple Music current playlist).
+    static func playQueueItem(source: MediaSourceApp, pid: pid_t?, index: Int) async {
+        guard index >= 1 else { return }
+        await withCheckedContinuation { continuation in
+            queue.async {
+                let target = pid.map { NSAppleEventDescriptor(processIdentifier: $0) }
+                    ?? NSAppleEventDescriptor(bundleIdentifier: source.bundleIdentifier)
+                switch source {
+                case .kaset, .kasetPlus:
+                    let event = NSAppleEventDescriptor.appleEvent(
+                        withEventClass: kasetEventClass,
+                        eventID: kasetPlayIndexEventID,
+                        targetDescriptor: target,
+                        returnID: AEReturnID(kAutoGenerateReturnID),
+                        transactionID: AETransactionID(kAnyTransactionID)
+                    )
+                    event.setParam(NSAppleEventDescriptor(int32: Int32(index)), forKeyword: AEKeyword(keyDirectObject))
+                    _ = try? event.sendEvent(options: [.waitForReply, .neverInteract], timeout: aeTimeout)
+                case .music:
+                    let playlistSpec = propertySpecifier(code: propCurrentPlaylist, container: .null())
+                    let trackSpec = indexSpecifier(elementClass: classTrack, index: Int32(index), container: playlistSpec)
+                    let event = NSAppleEventDescriptor.appleEvent(
+                        withEventClass: musicEventClass,
+                        eventID: musicPlayID,
+                        targetDescriptor: target,
+                        returnID: AEReturnID(kAutoGenerateReturnID),
+                        transactionID: AETransactionID(kAnyTransactionID)
+                    )
+                    event.setParam(trackSpec, forKeyword: AEKeyword(keyDirectObject))
+                    _ = try? event.sendEvent(options: [.waitForReply, .neverInteract], timeout: aeTimeout)
+                case .spotify:
+                    break
+                }
+                continuation.resume()
+            }
+        }
+    }
+
+    /// Removes a queued item by YouTube video ID in Kaset / KasetPlus.
+    static func removeFromQueue(source: MediaSourceApp, pid: pid_t?, videoID: String) async {
+        guard (source == .kaset || source == .kasetPlus), !videoID.isEmpty else { return }
+        await withCheckedContinuation { continuation in
+            queue.async {
+                let target = pid.map { NSAppleEventDescriptor(processIdentifier: $0) }
+                    ?? NSAppleEventDescriptor(bundleIdentifier: source.bundleIdentifier)
+                let event = NSAppleEventDescriptor.appleEvent(
+                    withEventClass: kasetEventClass,
+                    eventID: kasetRemoveQueueEventID,
+                    targetDescriptor: target,
+                    returnID: AEReturnID(kAutoGenerateReturnID),
+                    transactionID: AETransactionID(kAnyTransactionID)
+                )
+                event.setParam(NSAppleEventDescriptor(string: videoID), forKeyword: AEKeyword(keyDirectObject))
+                _ = try? event.sendEvent(options: [.waitForReply, .neverInteract], timeout: aeTimeout)
+                continuation.resume()
+            }
+        }
+    }
+
+    private static func sendSimpleCommand(
+        source: MediaSourceApp,
+        pid: pid_t?,
+        eventClass: OSType,
+        eventID: OSType
+    ) async {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                let target = pid.map { NSAppleEventDescriptor(processIdentifier: $0) }
+                    ?? NSAppleEventDescriptor(bundleIdentifier: source.bundleIdentifier)
+                let event = NSAppleEventDescriptor.appleEvent(
+                    withEventClass: eventClass,
+                    eventID: eventID,
+                    targetDescriptor: target,
+                    returnID: AEReturnID(kAutoGenerateReturnID),
+                    transactionID: AETransactionID(kAnyTransactionID)
+                )
+                _ = try? event.sendEvent(options: [.waitForReply, .neverInteract], timeout: aeTimeout)
+                continuation.resume()
+            }
+        }
+    }
+
+    private static func fetchKasetQueueSync(target: NSAppleEventDescriptor) -> [QueueTrackItem] {
+        let event = NSAppleEventDescriptor.appleEvent(
+            withEventClass: kasetEventClass,
+            eventID: kasetGetQueueEventID,
+            targetDescriptor: target,
+            returnID: AEReturnID(kAutoGenerateReturnID),
+            transactionID: AETransactionID(kAnyTransactionID)
+        )
+        guard let reply = try? event.sendEvent(options: [.waitForReply, .neverInteract], timeout: 1.8),
+              (reply.forKeyword(AEKeyword(keyErrorNumber))?.int32Value ?? 0) == 0,
+              let jsonString = reply.forKeyword(AEKeyword(keyDirectObject))?.stringValue ?? reply.stringValue,
+              let data = jsonString.data(using: .utf8) else {
+            return []
+        }
+
+        let rawItems: [KasetQueueRawItem]
+        let explicitCurrentIdx: Int?
+        if let payload = try? JSONDecoder().decode(KasetQueuePayload.self, from: data),
+           let list = payload.items ?? payload.tracks ?? payload.queue ?? payload.entries {
+            rawItems = list
+            explicitCurrentIdx = payload.currentIndex
+        } else if let array = try? JSONDecoder().decode([KasetQueueRawItem].self, from: data) {
+            rawItems = array
+            explicitCurrentIdx = nil
+        } else {
+            return []
+        }
+
+        let activeIndex = explicitCurrentIdx ?? rawItems.firstIndex(where: { $0.isCurrent == true }) ?? -1
+        let startIdx = max(0, activeIndex + 1)
+        guard startIdx < rawItems.count else { return [] }
+
+        return rawItems[startIdx..<min(rawItems.count, startIdx + 24)].enumerated().compactMap { offset, item in
+            let zeroBased = startIdx + offset
+            let title = (item.title ?? item.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty else { return nil }
+            let artist = (item.artist ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawArt = item.thumbnailURL ?? item.artworkURL
+            let artURL = rawArt.flatMap { URL(string: $0) }
+            let vid = item.audioVideoId ?? item.videoId
+            let oneBased = item.index.map { $0 >= 1 ? $0 : ($0 + 1) } ?? (zeroBased + 1)
+            return QueueTrackItem(
+                id: "\(vid ?? title)-\(oneBased)",
+                title: title,
+                artist: artist,
+                artworkURL: artURL,
+                queueIndex: oneBased,
+                videoID: vid,
+                canRemove: vid != nil
+            )
+        }
+    }
+
+    private static func fetchMusicQueueSync(target: NSAppleEventDescriptor) -> [QueueTrackItem] {
+        let trackSpec = propertySpecifier(code: propCurrentTrack, container: .null())
+        guard let idxDesc = try? getProperty(propIndex, of: trackSpec, target: target) else {
+            return []
+        }
+        let currentIdx = Int(idxDesc.int32Value)
+        guard currentIdx >= 1 else { return [] }
+
+        let playlistSpec = propertySpecifier(code: propCurrentPlaylist, container: .null())
+        var items: [QueueTrackItem] = []
+        items.reserveCapacity(12)
+        for offset in 1...12 {
+            let nextIdx = currentIdx + offset
+            let itemSpec = indexSpecifier(elementClass: classTrack, index: Int32(nextIdx), container: playlistSpec)
+            guard let nameDesc = try? getProperty(propName, of: itemSpec, target: target),
+                  let title = nameDesc.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !title.isEmpty else {
+                break
+            }
+            let artist = (try? getProperty(propArtist, of: itemSpec, target: target).stringValue)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            items.append(QueueTrackItem(
+                id: "music-\(nextIdx)-\(title)",
+                title: title,
+                artist: artist,
+                artworkURL: nil,
+                queueIndex: nextIdx,
+                videoID: nil,
+                canRemove: false
+            ))
+        }
+        return items
+    }
+
     // MARK: - Per-app AE queries (always called on `queue`)
 
     private static func querySync(_ source: MediaSourceApp, pid: pid_t, cached: CachedTrackMetadata?) -> QueryOutcome {
@@ -160,7 +486,7 @@ enum AppleEventsMediaBridge {
                 return .idle
             }
             if payload.isAd == true { return .idle }
-            let title = payload.currentTrack?.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let title = (payload.currentTrack?.name ?? payload.currentTrack?.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !title.isEmpty else { return .idle }
             let artist = payload.currentTrack?.artist?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let album = payload.currentTrack?.album?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -173,6 +499,8 @@ enum AppleEventsMediaBridge {
             let isPlaying = (payload.isPlaying ?? false) && !(payload.isPaused ?? false)
             let rawVideoID = payload.currentTrack?.videoId?.trimmingCharacters(in: .whitespacesAndNewlines)
             let videoID = (rawVideoID?.count == 11) ? rawVideoID : nil
+            let artURL = payload.currentTrack?.artworkURL ?? payload.currentTrack?.thumbnailURL
+            let liked: Bool? = payload.likeStatus.map { $0.lowercased() == "liked" || $0.lowercased() == "like" }
             return .snapshot(MediaSnapshot(
                 source: source,
                 title: title,
@@ -184,6 +512,8 @@ enum AppleEventsMediaBridge {
                 playbackRate: isPlaying ? 1.0 : 0.0,
                 videoID: videoID,
                 canSeek: false,
+                artworkURLString: artURL,
+                isLiked: liked,
                 sentAt: sentAt,
                 receivedAt: receivedAt
             ))
@@ -223,8 +553,10 @@ enum AppleEventsMediaBridge {
             let artist: String
             let album: String
             let duration: Double
+            var artworkURLString: String?
+            var isLiked: Bool?
             if let cached, cached.title == title, !cached.artist.isEmpty {
-                // Track title unchanged — reuse cached artist/album/duration (saves 3 Apple Event IPCs).
+                // Track title unchanged — reuse cached artist/album/duration (saves 3+ Apple Event IPCs).
                 artist = cached.artist
                 album = cached.album
                 duration = cached.duration
@@ -245,6 +577,18 @@ enum AppleEventsMediaBridge {
                     }
                 }
                 duration = (parsedDuration.isFinite && parsedDuration > 0 && parsedDuration < 360_000) ? parsedDuration : 0
+
+                if source == .spotify {
+                    artworkURLString = (try? getProperty(propSpotifyArtworkURL, of: trackSpec, target: target).stringValue)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let starDesc = try? getProperty(propSpotifyStarred, of: trackSpec, target: target) {
+                        isLiked = starDesc.booleanValue
+                    }
+                } else if source == .music {
+                    if let favDesc = try? getProperty(propFavorited, of: trackSpec, target: target) {
+                        isLiked = favDesc.booleanValue
+                    }
+                }
             }
 
             let sentAt = Date.now
@@ -263,6 +607,8 @@ enum AppleEventsMediaBridge {
                 playbackRate: isPlaying ? 1.0 : 0.0,
                 videoID: nil,
                 canSeek: true,
+                artworkURLString: artworkURLString,
+                isLiked: isLiked,
                 sentAt: sentAt,
                 receivedAt: receivedAt
             ))
@@ -277,6 +623,15 @@ enum AppleEventsMediaBridge {
         record.setDescriptor(container, forKeyword: AEKeyword(keyAEContainer))
         record.setDescriptor(NSAppleEventDescriptor(enumCode: OSType(formPropertyID)), forKeyword: AEKeyword(keyAEKeyForm))
         record.setDescriptor(NSAppleEventDescriptor(typeCode: code), forKeyword: AEKeyword(keyAEKeyData))
+        return record.coerce(toDescriptorType: DescType(typeObjectSpecifier)) ?? record
+    }
+
+    private static func indexSpecifier(elementClass: OSType, index: Int32, container: NSAppleEventDescriptor) -> NSAppleEventDescriptor {
+        let record = NSAppleEventDescriptor.record()
+        record.setDescriptor(NSAppleEventDescriptor(typeCode: elementClass), forKeyword: AEKeyword(keyAEDesiredClass))
+        record.setDescriptor(container, forKeyword: AEKeyword(keyAEContainer))
+        record.setDescriptor(NSAppleEventDescriptor(enumCode: OSType(formAbsolutePosition)), forKeyword: AEKeyword(keyAEKeyForm))
+        record.setDescriptor(NSAppleEventDescriptor(int32: index), forKeyword: AEKeyword(keyAEKeyData))
         return record.coerce(toDescriptorType: DescType(typeObjectSpecifier)) ?? record
     }
 
@@ -345,8 +700,15 @@ public final class LyricsController {
     private var currentPollInterval: TimeInterval = 0
     private var pollTask: Task<Void, Never>?
     private var lyricsTask: Task<Void, Never>?
+    private var artworkTask: Task<Void, Never>?
+    private var queueTask: Task<Void, Never>?
     private var loseSongWorkItem: DispatchWorkItem?
     private var recheckWorkItem: DispatchWorkItem?
+
+    /// True while a surface that needs album artwork & metadata (e.g. Mini Player) is active.
+    private var artworkConsumerTokens: Set<UUID> = []
+    private var lastArtworkTrackKey = ""
+    private var lastArtworkURLString: String?
 
     // Clock reconciliation & stale-timestamp guard state (mirroring RadianTweaks Player.swift)
     private var asked: Date?
@@ -420,11 +782,18 @@ public final class LyricsController {
         pollTask = nil
         lyricsTask?.cancel()
         lyricsTask = nil
+        artworkTask?.cancel()
+        artworkTask = nil
+        queueTask?.cancel()
+        queueTask = nil
         loseSongWorkItem?.cancel()
         loseSongWorkItem = nil
         recheckWorkItem?.cancel()
         recheckWorkItem = nil
         visibleTokens.removeAll()
+        artworkConsumerTokens.removeAll()
+        lastArtworkTrackKey = ""
+        lastArtworkURLString = nil
         isShelfWidgetMounted = false
         deniedBackoffUntil.removeAll()
         hasCompletedInitialPoll = false
@@ -437,10 +806,17 @@ public final class LyricsController {
 
     var hasVisibleSurface: Bool { !visibleTokens.isEmpty }
 
-    func registerVisibleSurface(_ token: UUID, isShelfWidget: Bool) {
+    func registerVisibleSurface(_ token: UUID, isShelfWidget: Bool, needsArtwork: Bool = false) {
         let wasEmpty = visibleTokens.isEmpty
         visibleTokens.insert(token)
         if isShelfWidget { isShelfWidgetMounted = true }
+        if needsArtwork {
+            let hadArtworkConsumers = !artworkConsumerTokens.isEmpty
+            artworkConsumerTokens.insert(token)
+            if !hadArtworkConsumers && song.hasTrack {
+                syncArtworkAndExtrasForCurrentSong(artworkURLString: lastArtworkURLString, force: song.artworkImage == nil)
+            }
+        }
         if wasEmpty {
             hasClockLock = false
             lastQuantizedSecond = nil
@@ -452,6 +828,7 @@ public final class LyricsController {
 
     func unregisterVisibleSurface(_ token: UUID, isShelfWidget: Bool) {
         visibleTokens.remove(token)
+        artworkConsumerTokens.remove(token)
         if isShelfWidget { isShelfWidgetMounted = false }
         updatePollingAndShelfHold()
     }
@@ -541,6 +918,113 @@ public final class LyricsController {
             }
         }
         scheduleRecheck()
+    }
+
+    public func seekRelative(by deltaSeconds: Double) {
+        guard song.hasTrack, song.canSeek else { return }
+        let target = song.position(at: .now) + deltaSeconds
+        seek(to: target)
+    }
+
+    public func openActivePlayerApp() {
+        guard let source = song.sourceApp else { return }
+        for bundleID in source.bundleIdentifiers {
+            let apps = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+                .filter { !$0.isTerminated }
+            if let app = apps.first(where: { $0.activationPolicy != .prohibited }) ?? apps.first {
+                app.activate()
+                return
+            }
+        }
+    }
+
+    public func togglePlayPause() {
+        guard song.hasTrack, let source = song.sourceApp else { return }
+        // Optimistic immediate toggle for instant UI responsiveness.
+        let nowPos = song.position(at: .now)
+        song.isPlaying.toggle()
+        song.move(to: nowPos, notify: true)
+        hasClockLock = false
+        let pid = Self.runningPID(for: source)
+        Task { [weak self] in
+            await AppleEventsMediaBridge.togglePlayPause(source: source, pid: pid)
+            await MainActor.run { self?.scheduleRecheck() }
+        }
+        updatePollingAndShelfHold()
+    }
+
+    public func nextTrack() {
+        guard song.hasTrack, let source = song.sourceApp else { return }
+        hasClockLock = false
+        let pid = Self.runningPID(for: source)
+        Task { [weak self] in
+            await AppleEventsMediaBridge.nextTrack(source: source, pid: pid)
+            await MainActor.run { self?.scheduleRecheck() }
+        }
+    }
+
+    public func previousTrack() {
+        guard song.hasTrack, let source = song.sourceApp else { return }
+        hasClockLock = false
+        let pid = Self.runningPID(for: source)
+        Task { [weak self] in
+            await AppleEventsMediaBridge.previousTrack(source: source, pid: pid)
+            await MainActor.run { self?.scheduleRecheck() }
+        }
+    }
+
+    public func toggleLike() {
+        guard song.hasTrack, let source = song.sourceApp, source.supportsLikeMutation else { return }
+        let currentlyLiked = song.isLiked
+        song.isLiked = !currentlyLiked
+        let pid = Self.runningPID(for: source)
+        Task { [weak self] in
+            let confirmed = await AppleEventsMediaBridge.toggleLike(source: source, pid: pid, currentlyLiked: currentlyLiked)
+            await MainActor.run {
+                guard let self else { return }
+                self.song.isLiked = confirmed
+            }
+        }
+    }
+
+    public func refreshQueue() {
+        guard song.hasTrack, let source = song.sourceApp, source.supportsQueue else {
+            if !song.upNextQueue.isEmpty { song.upNextQueue = [] }
+            song.isLoadingQueue = false
+            return
+        }
+        queueTask?.cancel()
+        song.isLoadingQueue = true
+        let pid = Self.runningPID(for: source)
+        let trackTitle = song.title
+        queueTask = Task { [weak self] in
+            let items = await AppleEventsMediaBridge.fetchUpNextQueue(source: source, pid: pid)
+            await MainActor.run {
+                guard let self, !Task.isCancelled, self.song.title == trackTitle else { return }
+                self.song.upNextQueue = items
+                self.song.isLoadingQueue = false
+            }
+        }
+    }
+
+    public func playQueueItem(_ item: QueueTrackItem) {
+        guard let source = song.sourceApp, source.supportsQueue else { return }
+        let pid = Self.runningPID(for: source)
+        Task { [weak self] in
+            await AppleEventsMediaBridge.playQueueItem(source: source, pid: pid, index: item.queueIndex)
+            await MainActor.run { self?.scheduleRecheck() }
+        }
+    }
+
+    public func removeFromQueue(_ item: QueueTrackItem) {
+        guard let source = song.sourceApp, let vid = item.videoID else { return }
+        song.upNextQueue.removeAll { $0.id == item.id }
+        let pid = Self.runningPID(for: source)
+        Task { [weak self] in
+            await AppleEventsMediaBridge.removeFromQueue(source: source, pid: pid, videoID: vid)
+            try? await Task.sleep(for: .milliseconds(350))
+            await MainActor.run { self?.refreshQueue() }
+        }
     }
 
     private static func runningPID(for source: MediaSourceApp) -> pid_t? {
@@ -702,6 +1186,7 @@ public final class LyricsController {
         if song.sourceApp != snap.source { song.sourceApp = snap.source }
         if song.length != snap.duration { song.length = snap.duration }
         if song.canSeek != snap.canSeek { song.canSeek = snap.canSeek }
+        if let liked = snap.isLiked, song.isLiked != liked { song.isLiked = liked }
 
         // Keep optimistic user seek visible for 0.6s until the player reflects the seek.
         if let asked, asked.timeIntervalSinceNow > -0.6, !isNew {
@@ -720,6 +1205,9 @@ public final class LyricsController {
             lastQuantizedSecond = nil
             lastQuantizedPollDate = nil
             lastQuantizedAdvanceDate = nil
+            if snap.isLiked == nil { song.isLiked = false }
+            song.isExplicit = false
+            song.upNextQueue = []
         }
 
         if song.isPlaying != snap.isPlaying { song.isPlaying = snap.isPlaying }
@@ -729,7 +1217,18 @@ public final class LyricsController {
         reconcileClock(snapshot: snap, isNew: isNew)
 
         if isNew {
+            lastArtworkURLString = snap.artworkURLString
             syncLyricsForCurrentSong()
+            if !artworkConsumerTokens.isEmpty {
+                syncArtworkAndExtrasForCurrentSong(artworkURLString: snap.artworkURLString, force: true)
+            } else {
+                lastArtworkTrackKey = ""
+            }
+        } else if let freshURL = snap.artworkURLString, !freshURL.isEmpty, lastArtworkURLString != freshURL {
+            lastArtworkURLString = freshURL
+            if !artworkConsumerTokens.isEmpty && song.artworkImage == nil {
+                syncArtworkAndExtrasForCurrentSong(artworkURLString: freshURL, force: true)
+            }
         }
 
         if isNew || prevPlaying != song.isPlaying || prevSource != song.sourceApp || prevHasTrack != song.hasTrack {
@@ -901,7 +1400,13 @@ public final class LyricsController {
             guard let self else { return }
             self.lyricsTask?.cancel()
             self.lyricsTask = nil
+            self.artworkTask?.cancel()
+            self.artworkTask = nil
+            self.queueTask?.cancel()
+            self.queueTask = nil
             self.lastLyricsKey = ""
+            self.lastArtworkTrackKey = ""
+            self.lastArtworkURLString = nil
             self.lastReportedElapsed = -1
             self.lastReportedPlaying = false
             self.lastQuantizedSecond = nil
@@ -919,6 +1424,14 @@ public final class LyricsController {
             self.song.isPlaying = false
             self.song.length = 0
             self.song.canSeek = false
+            self.song.isExplicit = false
+            self.song.isLiked = false
+            self.song.artworkImage = nil
+            self.song.artworkBlurredImage = nil
+            self.song.artworkAccentColor = LyricsPlaybackModel.defaultAccentColor
+            self.song.artworkSecondaryColor = LyricsPlaybackModel.defaultSecondaryAccentColor
+            self.song.upNextQueue = []
+            self.song.isLoadingQueue = false
             self.song.lyrics = .idle
             self.song.move(to: 0, notify: true)
             self.loseSongWorkItem = nil
@@ -975,6 +1488,57 @@ public final class LyricsController {
                 guard let self, !Task.isCancelled, self.lastLyricsKey == key else { return }
                 withAnimation(LyricsMotion.animation) { self.song.lyrics = result }
                 self.onDiscreteStateChange?()
+            }
+        }
+    }
+
+    // MARK: - Artwork & Metadata Enrichment (Mini Player Only)
+
+    private func syncArtworkAndExtrasForCurrentSong(artworkURLString: String?, force: Bool) {
+        guard song.hasTrack, !song.title.isEmpty, let source = song.sourceApp else { return }
+        let trackKey = "\(source.rawValue)|\(song.title)|\(song.artist)|\(song.videoID ?? "")"
+        if !force, trackKey == lastArtworkTrackKey, song.artworkImage != nil { return }
+        lastArtworkTrackKey = trackKey
+        artworkTask?.cancel()
+
+        let title = song.title
+        let artist = song.artist
+        let pid = Self.runningPID(for: source)
+        let directURL = artworkURLString.flatMap { URL(string: $0) }
+
+        artworkTask = Task { [weak self] in
+            async let enrichmentTask = TrackMediaExtras.fetchEnrichment(title: title, artist: artist)
+
+            var resolved: TrackMediaExtras.ResolvedArtwork?
+            if let directURL {
+                resolved = await TrackMediaExtras.resolveArtwork(url: directURL)
+            } else if source == .music {
+                if let rawData = await AppleEventsMediaBridge.fetchAppleMusicArtworkData(pid: pid) {
+                    resolved = TrackMediaExtras.resolveArtwork(data: rawData, cacheKey: trackKey)
+                }
+            }
+
+            let enrichment = await enrichmentTask
+            if resolved == nil, let fallbackURL = enrichment.fallbackArtworkURL {
+                resolved = await TrackMediaExtras.resolveArtwork(url: fallbackURL)
+            }
+
+            await MainActor.run {
+                guard let self, !Task.isCancelled, self.lastArtworkTrackKey == trackKey else { return }
+                if self.song.isExplicit != enrichment.isExplicit {
+                    self.song.isExplicit = enrichment.isExplicit
+                }
+                if let resolved {
+                    self.song.artworkBlurredImage = resolved.blurredImage
+                    self.song.artworkAccentColor = resolved.primaryColor
+                    self.song.artworkSecondaryColor = resolved.secondaryColor
+                    self.song.artworkImage = resolved.image
+                } else {
+                    self.song.artworkBlurredImage = nil
+                    self.song.artworkAccentColor = LyricsPlaybackModel.defaultAccentColor
+                    self.song.artworkSecondaryColor = LyricsPlaybackModel.defaultSecondaryAccentColor
+                    self.song.artworkImage = nil
+                }
             }
         }
     }

@@ -21,7 +21,7 @@ final class PopOutPresentationState {
 /// 120 Hz ProMotion-synced damped harmonic spring animator for smooth macOS Picture-in-Picture
 /// window gliding, stashing, and unstashing without AppKit's choppy `NSMoveHelper`.
 @MainActor
-private final class PopOutSpringAnimator: NSObject {
+final class PopOutSpringAnimator: NSObject {
     private var displayLink: CADisplayLink?
     private weak var window: NSWindow?
     private var lastTime: CFTimeInterval = 0
@@ -39,6 +39,7 @@ private final class PopOutSpringAnimator: NSObject {
     private var animatesSize = false
     private var stiffness: CGFloat = 102.7
     private var damping: CGFloat = 19.9
+    private var onStep: ((NSRect) -> Void)?
     private var onComplete: (() -> Void)?
 
     var isRunning: Bool { displayLink != nil }
@@ -47,6 +48,7 @@ private final class PopOutSpringAnimator: NSObject {
         displayLink?.invalidate()
         displayLink = nil
         window = nil
+        onStep = nil
         onComplete = nil
     }
 
@@ -56,6 +58,7 @@ private final class PopOutSpringAnimator: NSObject {
         initialVelocity: CGPoint = .zero,
         response: CGFloat = 0.62,
         dampingRatio: CGFloat = 0.98,
+        onStep: ((NSRect) -> Void)? = nil,
         onComplete: (() -> Void)? = nil
     ) {
         stop()
@@ -69,6 +72,7 @@ private final class PopOutSpringAnimator: NSObject {
             } else {
                 win.setFrameOrigin(target.origin)
             }
+            onStep?(target)
             onComplete?()
             return
         }
@@ -88,6 +92,7 @@ private final class PopOutSpringAnimator: NSObject {
         self.velH = 0
         self.targetRect = target
         self.animatesSize = sizeChanges
+        self.onStep = onStep
         self.onComplete = onComplete
         self.lastTime = CACurrentMediaTime()
 
@@ -129,6 +134,7 @@ private final class PopOutSpringAnimator: NSObject {
 
         if posErr < 0.25 && posVel < 2.0 && sizeErr < 0.25 && sizeVel < 2.0 {
             let finalTarget = targetRect
+            let stepCb = onStep
             let completion = onComplete
             stop()
             if animatesSize {
@@ -136,6 +142,7 @@ private final class PopOutSpringAnimator: NSObject {
             } else {
                 win.setFrameOrigin(finalTarget.origin)
             }
+            stepCb?(finalTarget)
             completion?()
             return
         }
@@ -147,9 +154,13 @@ private final class PopOutSpringAnimator: NSObject {
         if animatesSize {
             let rw = (max(48, curW) * scale).rounded() / scale
             let rh = (max(48, curH) * scale).rounded() / scale
-            win.setFrame(NSRect(x: rx, y: ry, width: rw, height: rh), display: true)
+            let rect = NSRect(x: rx, y: ry, width: rw, height: rh)
+            win.setFrame(rect, display: true)
+            onStep?(rect)
         } else {
-            win.setFrameOrigin(NSPoint(x: rx, y: ry))
+            let pt = NSPoint(x: rx, y: ry)
+            win.setFrameOrigin(pt)
+            onStep?(NSRect(origin: pt, size: win.frame.size))
         }
     }
 
@@ -418,10 +429,11 @@ final class PopOutDragController {
             window: win,
             to: targetFrame,
             response: 0.54,
-            dampingRatio: 0.97
-        ) { [weak self] in
-            self?.onPersistFrame(targetFrame)
-        }
+            dampingRatio: 0.97,
+            onComplete: { [weak self] in
+                self?.onPersistFrame(targetFrame)
+            }
+        )
     }
 
     private func stash(window win: NSWindow, to edge: PopOutStashEdge) {
@@ -625,10 +637,11 @@ final class PopOutDragController {
             to: finalRect,
             initialVelocity: velocity,
             response: 0.62,
-            dampingRatio: 0.98
-        ) { [weak self] in
-            self?.onPersistFrame(finalRect)
-        }
+            dampingRatio: 0.98,
+            onComplete: { [weak self] in
+                self?.onPersistFrame(finalRect)
+            }
+        )
     }
 }
 
@@ -654,6 +667,23 @@ final class PopOutLyricsWindowController: NSObject, NSWindowDelegate {
     }
 
     private final class PopOutWindow: NSPanel {
+        struct ResizeEdges: OptionSet {
+            let rawValue: UInt8
+            static let left = ResizeEdges(rawValue: 1 << 0)
+            static let right = ResizeEdges(rawValue: 1 << 1)
+            static let bottom = ResizeEdges(rawValue: 1 << 2)
+            static let top = ResizeEdges(rawValue: 1 << 3)
+        }
+
+        var isResizingAllowed: (() -> Bool)?
+        var onWillBeginResize: (() -> Void)?
+        var onDidEndResize: ((NSRect) -> Void)?
+
+        private var activeResizeEdges: ResizeEdges = []
+        private var resizeStartMouse: NSPoint = .zero
+        private var resizeStartFrame: NSRect = .zero
+        private var isShowingResizeCursor = false
+
         override var canBecomeKey: Bool { true }
         override var canBecomeMain: Bool { false }
 
@@ -677,12 +707,192 @@ final class PopOutLyricsWindowController: NSObject, NSWindowDelegate {
             }
             return rect
         }
+
+        /// Handles edge and corner resizing directly via `setFrame` so macOS AppKit's native
+        /// resize loop never refuses to shrink the top edge below `visibleFrame.minY` when the
+        /// pop-out window is already sitting beside the Dock.
+        override func sendEvent(_ event: NSEvent) {
+            switch event.type {
+            case .leftMouseDown:
+                if isResizingAllowed?() ?? true {
+                    let edges = resizeHitEdges(for: event.locationInWindow)
+                    if !edges.isEmpty {
+                        onWillBeginResize?()
+                        activeResizeEdges = edges
+                        resizeStartMouse = NSEvent.mouseLocation
+                        resizeStartFrame = frame
+                        applyResizeCursor(for: edges)
+                        return
+                    }
+                }
+            case .leftMouseDragged:
+                if !activeResizeEdges.isEmpty {
+                    performCustomResize()
+                    applyResizeCursor(for: activeResizeEdges)
+                    return
+                }
+            case .leftMouseUp:
+                if !activeResizeEdges.isEmpty {
+                    activeResizeEdges = []
+                    resetResizeCursorIfNeeded()
+                    onDidEndResize?(frame)
+                    return
+                }
+            case .mouseMoved:
+                if activeResizeEdges.isEmpty {
+                    if isResizingAllowed?() ?? true {
+                        let edges = resizeHitEdges(for: event.locationInWindow)
+                        if !edges.isEmpty {
+                            applyResizeCursor(for: edges)
+                        } else {
+                            resetResizeCursorIfNeeded()
+                        }
+                    } else {
+                        resetResizeCursorIfNeeded()
+                    }
+                }
+            case .mouseExited:
+                if activeResizeEdges.isEmpty {
+                    resetResizeCursorIfNeeded()
+                }
+            default:
+                break
+            }
+            super.sendEvent(event)
+        }
+
+        private func resizeHitEdges(for p: NSPoint) -> ResizeEdges {
+            let w = frame.width
+            let h = frame.height
+            let outerMargin: CGFloat = 8
+            guard p.x >= -outerMargin && p.x <= w + outerMargin && p.y >= -outerMargin && p.y <= h + outerMargin else {
+                return []
+            }
+
+            let innerEdge: CGFloat = 6
+            let cornerInset: CGFloat = (h < 100) ? 10 : 14
+
+            // Protect Close and Pin buttons on the top-left of the bar so clicks there never start a resize.
+            let nearTopButtons = (p.x >= 7 && p.x <= 72 && p.y >= h - 34 && p.y <= h - 2.5)
+            if nearTopButtons {
+                return []
+            }
+
+            let isOutsideHoriz = p.x < 0 || p.x > w
+            let isOutsideVert = p.y < 0 || p.y > h
+
+            var edges: ResizeEdges = []
+            if p.x <= innerEdge { edges.insert(.left) }
+            else if p.x >= w - innerEdge { edges.insert(.right) }
+
+            let topThreshold: CGFloat = (p.x >= 7 && p.x <= 72 && h < 100) ? 2.5 : innerEdge
+            if p.y <= innerEdge { edges.insert(.bottom) }
+            else if p.y >= h - topThreshold { edges.insert(.top) }
+
+            // Expand rounded corner grab zones when already on an edge or in the outer halo.
+            if !edges.isEmpty || isOutsideHoriz || isOutsideVert {
+                if edges.contains(.top) || edges.contains(.bottom) {
+                    let leftCornerLimit: CGFloat = (edges.contains(.top) && h < 100) ? 7 : cornerInset
+                    if p.x <= leftCornerLimit { edges.insert(.left) }
+                    else if p.x >= w - cornerInset { edges.insert(.right) }
+                }
+                if edges.contains(.left) || edges.contains(.right) {
+                    if p.y <= cornerInset { edges.insert(.bottom) }
+                    else if p.y >= h - cornerInset {
+                        if !(edges.contains(.left) && h < 100 && p.x >= 7) {
+                            edges.insert(.top)
+                        }
+                    }
+                }
+            }
+
+            return edges
+        }
+
+        private func performCustomResize() {
+            let currentMouse = NSEvent.mouseLocation
+            let dx = currentMouse.x - resizeStartMouse.x
+            let dy = currentMouse.y - resizeStartMouse.y
+
+            let minW = max(contentMinSize.width, 160)
+            let minH = max(contentMinSize.height, 52)
+            let maxW = contentMaxSize.width > 0 ? contentMaxSize.width : 780
+            let maxH = contentMaxSize.height > 0 ? contentMaxSize.height : 960
+
+            let targetScreen = self.screen ?? NSScreen.main
+            let visible = targetScreen?.visibleFrame
+            let full = targetScreen?.frame
+
+            var newX = resizeStartFrame.origin.x
+            var newY = resizeStartFrame.origin.y
+            var newW = resizeStartFrame.size.width
+            var newH = resizeStartFrame.size.height
+
+            if activeResizeEdges.contains(.right) {
+                newW = min(maxW, max(minW, resizeStartFrame.width + dx))
+            } else if activeResizeEdges.contains(.left) {
+                newW = min(maxW, max(minW, resizeStartFrame.width - dx))
+                newX = resizeStartFrame.maxX - newW
+            }
+
+            if activeResizeEdges.contains(.top) {
+                var proposedH = min(maxH, max(minH, resizeStartFrame.height + dy))
+                if let visible, newY + proposedH > visible.maxY {
+                    proposedH = max(minH, visible.maxY - newY)
+                }
+                newH = proposedH
+            } else if activeResizeEdges.contains(.bottom) {
+                var proposedH = min(maxH, max(minH, resizeStartFrame.height - dy))
+                var proposedY = resizeStartFrame.maxY - proposedH
+                if let full, proposedY < full.minY {
+                    proposedY = full.minY
+                    proposedH = max(minH, resizeStartFrame.maxY - proposedY)
+                }
+                newY = proposedY
+                newH = proposedH
+            }
+
+            setFrame(NSRect(x: newX, y: newY, width: newW, height: newH), display: true)
+        }
+
+        private func applyResizeCursor(for edges: ResizeEdges) {
+            let cursor: NSCursor
+            if #available(macOS 15.0, *) {
+                let pos: NSCursor.FrameResizePosition
+                switch (edges.contains(.left), edges.contains(.right), edges.contains(.top), edges.contains(.bottom)) {
+                case (true, false, true, false): pos = .topLeft
+                case (false, true, true, false): pos = .topRight
+                case (true, false, false, true): pos = .bottomLeft
+                case (false, true, false, true): pos = .bottomRight
+                case (true, false, false, false): pos = .left
+                case (false, true, false, false): pos = .right
+                case (false, false, true, false): pos = .top
+                default: pos = .bottom
+                }
+                cursor = NSCursor.frameResize(position: pos, directions: .all)
+            } else {
+                if edges.contains(.left) || edges.contains(.right) {
+                    cursor = NSCursor.resizeLeftRight
+                } else {
+                    cursor = NSCursor.resizeUpDown
+                }
+            }
+            cursor.set()
+            isShowingResizeCursor = true
+        }
+
+        private func resetResizeCursorIfNeeded() {
+            if isShowingResizeCursor {
+                NSCursor.arrow.set()
+                isShowingResizeCursor = false
+            }
+        }
     }
 
     /// Mirrors Droppy's `DroppyFixedWindowHostingView` policy so `NSHostingView` never fights the
     /// window frame or triggers macOS 26/27 constraint re-entry during live 120 fps lyrics ticks,
     /// while enabling first-click interaction even when another app is active.
-    private final class FixedFirstMouseHostingView<Content: View>: NSHostingView<Content> {
+    final class FixedFirstMouseHostingView<Content: View>: NSHostingView<Content> {
         private var pinnedSafeAreaInsets: NSEdgeInsets?
 
         required init(rootView: Content) {
@@ -833,6 +1043,16 @@ final class PopOutLyricsWindowController: NSObject, NSWindowDelegate {
         win.contentMinSize = Self.minSize
         win.contentMaxSize = Self.maxSize
         win.delegate = self
+        win.isResizingAllowed = { [weak self] in
+            guard let self else { return false }
+            return self.presentationState.stashedEdge == nil && !self.dragController.isDragging
+        }
+        win.onWillBeginResize = { [weak self] in
+            self?.dragController.cancelDrag()
+        }
+        win.onDidEndResize = { [weak self] newFrame in
+            self?.schedulePersistFrame(newFrame)
+        }
         applyFloatingBehavior(to: win, alwaysOnTop: droplet.popOutAlwaysOnTop)
         dragController.attach(window: win)
 

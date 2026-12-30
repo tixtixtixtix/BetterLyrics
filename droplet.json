@@ -1,9 +1,9 @@
 {
   "id": "better-lyrics",
   "name": "Better Lyrics",
-  "version": "1.0.1",
-  "summary": "Expanded word-synced lyrics on your shelf and pop-out window",
-  "description": "Better Lyrics brings an expanded multi-line word-synced lyrics stage to Droppy's shelf and a resizable pop-out window.\n\nPowered by Unison, Better Lyrics, LyricsPlus, and LRCLIB, it renders smooth GPU-accelerated word-by-word phrase sweeps, bracket-stripped background vocals, left-and-right multi-singer duet alignment, true overlapping-line unblur, manual trackpad browsing with automatic return, and tap-to-seek for Apple Music, Spotify, Kaset, and KasetPlus.",
+  "version": "1.1.0",
+  "summary": "Expanded word-synced lyrics and a floating Mini Player for Droppy",
+  "description": "Better Lyrics brings an expanded multi-line word-synced lyrics stage to Droppy's shelf, a resizable pop-out lyrics window, and a floating Mini Player.\n\nPowered by Unison, Better Lyrics, LyricsPlus, and LRCLIB, it renders smooth GPU-accelerated word-by-word phrase sweeps, bracket-stripped background vocals, left-and-right multi-singer duet alignment, true overlapping-line unblur, manual trackpad browsing with automatic return, and tap-to-seek for Apple Music, Spotify, Kaset, and KasetPlus. The Mini Player adds Mini, Compact, Compact+Lyrics, Expanded Artwork, Lyric, and Up Next views with 1:1 continuous scroll/pinch morphing, customizable side controls, platform-native favorite icons, adjustable scale, PiP snapping, and edge stashing.",
   "category": "Media",
   "kit": {
     "abi": 1,
@@ -18,11 +18,11 @@
     "global-shortcuts"
   ],
   "capabilityReasons": {
-    "network-client": "Fetches synced and plain lyrics from Better Lyrics and LRCLib.",
-    "apple-events": "Reads live playback position and supports tap-to-seek in Apple Music, Spotify, Kaset, and KasetPlus.",
+    "network-client": "Fetches synced and plain lyrics plus fallback track artwork and explicit metadata.",
+    "apple-events": "Reads live playback position, artwork, and queue, and controls playback and seeking in Apple Music, Spotify, Kaset, and KasetPlus.",
     "shelf-read": "Pauses playback polling and lyric animations while the shelf is closed.",
     "shelf-write": "Optionally holds the shelf open while you watch synced lyrics.",
-    "global-shortcuts": "Lets you toggle the pop-out lyrics window from anywhere."
+    "global-shortcuts": "Lets you toggle the pop-out lyrics window and Mini Player from anywhere."
   },
   "surfaces": [
     "shelf-widget",

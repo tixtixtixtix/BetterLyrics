@@ -22,15 +22,27 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
 
     static let widgetID: ShelfWidgetID = "better-lyrics"
     static let togglePopOutShortcutID = "toggle-popout"
+    static let toggleMiniPlayerShortcutID = "toggle-miniplayer"
 
     private static let holdShelfPrefKey = "holdShelfWhilePlaying"
     private static let popOutFloatPrefKey = "popOutAlwaysOnTop"
     static let popOutWasOpenPrefKey = "popout.wasOpen"
     static let popOutFramePrefKey = "popout.frame"
 
+    private static let miniPlayerFloatPrefKey = "miniPlayerAlwaysOnTop"
+    private static let miniPlayerScalePrefKey = "miniPlayerScale"
+    private static let miniPlayerLeftActionPrefKey = "miniPlayer.leftAction"
+    private static let miniPlayerLeftAltActionPrefKey = "miniPlayer.leftAltAction"
+    private static let miniPlayerRightActionPrefKey = "miniPlayer.rightAction"
+    private static let miniPlayerRightAltActionPrefKey = "miniPlayer.rightAltAction"
+    static let miniPlayerWasOpenPrefKey = "miniplayer.wasOpen"
+    static let miniPlayerFramePrefKey = "miniplayer.frame"
+    static let miniPlayerModePrefKey = "miniplayer.mode"
+
     var host: DropletHost?
     public let controller = LyricsController()
     private var popOutController: PopOutLyricsWindowController?
+    private var miniPlayerController: MiniPlayerWindowController?
     private var prefObserver: AnyCancellable?
     private let layoutInvalidationSubject = PassthroughSubject<ShelfWidgetID, Never>()
 
@@ -38,6 +50,8 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
     @Published var isShelfPinned = false
     /// Published mirror of pop-out window visibility for SwiftUI header & Settings buttons.
     @Published public private(set) var isPopOutOpen = false
+    /// Published mirror of Mini Player visibility for Settings & shelf controls.
+    @Published public private(set) var isMiniPlayerOpen = false
     /// True when the paired shelf widget should collapse to near-zero width (no lyrics available).
     @Published public private(set) var isShelfCollapsed = false
 
@@ -47,6 +61,8 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
         self.host = host
         let popOut = PopOutLyricsWindowController(droplet: self)
         self.popOutController = popOut
+        let miniPlayer = MiniPlayerWindowController(droplet: self)
+        self.miniPlayerController = miniPlayer
 
         controller.onDiscreteStateChange = { [weak self] in
             self?.updateShelfCollapseState()
@@ -56,11 +72,34 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
 
         prefObserver = host.preferences.didChange.sink { [weak self] key in
             guard let self else { return }
-            if key == Self.popOutFramePrefKey || key == Self.popOutWasOpenPrefKey {
+            if key == Self.popOutFramePrefKey
+                || key == Self.popOutWasOpenPrefKey
+                || key == Self.miniPlayerFramePrefKey
+                || key == Self.miniPlayerWasOpenPrefKey
+                || key == Self.miniPlayerModePrefKey {
                 return
             }
             if key == Self.popOutFloatPrefKey {
                 self.popOutController?.updateFloatingPreference(self.popOutAlwaysOnTop)
+                self.objectWillChange.send()
+                return
+            }
+            if key == Self.miniPlayerFloatPrefKey {
+                self.miniPlayerController?.updateFloatingPreference(self.miniPlayerAlwaysOnTop)
+                self.objectWillChange.send()
+                return
+            }
+            if key == Self.miniPlayerScalePrefKey {
+                self.miniPlayerController?.updateScalePreference(self.miniPlayerScale)
+                self.objectWillChange.send()
+                return
+            }
+            if key == Self.miniPlayerLeftActionPrefKey
+                || key == Self.miniPlayerLeftAltActionPrefKey
+                || key == Self.miniPlayerRightActionPrefKey
+                || key == Self.miniPlayerRightAltActionPrefKey {
+                self.objectWillChange.send()
+                return
             }
             self.controller.preferencesDidChange()
             self.objectWillChange.send()
@@ -74,10 +113,25 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
             self?.togglePopOutWindow()
         }
 
+        host.shortcuts.register(
+            id: Self.toggleMiniPlayerShortcutID,
+            title: "Toggle Better Lyrics mini player",
+            defaultShortcut: nil
+        ) { [weak self] in
+            self?.toggleMiniPlayer()
+        }
+
         if host.preferences.value(forKey: Self.popOutWasOpenPrefKey, default: false) {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.host != nil else { return }
                 self.popOutController?.open(makeKey: false)
+            }
+        }
+
+        if host.preferences.value(forKey: Self.miniPlayerWasOpenPrefKey, default: false) {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.host != nil else { return }
+                self.miniPlayerController?.open(makeKey: false)
             }
         }
 
@@ -87,13 +141,16 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
     public func deactivate() {
         prefObserver?.cancel()
         prefObserver = nil
-        // Preserve `popout.wasOpen` on shutdown/restart so the pop-out restores automatically on relaunch.
+        // Preserve `popout.wasOpen` & `miniplayer.wasOpen` on shutdown so windows restore on relaunch.
         popOutController?.teardownForDeactivate()
         popOutController = nil
+        miniPlayerController?.teardownForDeactivate()
+        miniPlayerController = nil
         controller.onDiscreteStateChange = nil
         controller.detach()
         isShelfPinned = false
         isPopOutOpen = false
+        isMiniPlayerOpen = false
         isShelfCollapsed = false
         host = nil
     }
@@ -161,6 +218,18 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
         objectWillChange.send()
     }
 
+    public func toggleMiniPlayer() {
+        miniPlayerController?.toggle()
+    }
+
+    func miniPlayerVisibilityDidChange() {
+        let open = miniPlayerController?.isOpen ?? false
+        if isMiniPlayerOpen != open {
+            isMiniPlayerOpen = open
+        }
+        objectWillChange.send()
+    }
+
     func toggleShelfPin() {
         isShelfPinned.toggle()
         controller.updatePollingAndShelfHold()
@@ -210,6 +279,85 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
         Binding(
             get: { self.popOutAlwaysOnTop },
             set: { self.host?.preferences.setValue($0, forKey: Self.popOutFloatPrefKey) }
+        )
+    }
+
+    var miniPlayerAlwaysOnTop: Bool {
+        host?.preferences.value(forKey: Self.miniPlayerFloatPrefKey, default: true) ?? true
+    }
+
+    var miniPlayerAlwaysOnTopBinding: Binding<Bool> {
+        Binding(
+            get: { self.miniPlayerAlwaysOnTop },
+            set: { self.host?.preferences.setValue($0, forKey: Self.miniPlayerFloatPrefKey) }
+        )
+    }
+
+    /// Overall Mini Player scale multiplier (`0.75 ... 1.35`, default `1.05`).
+    var miniPlayerScale: CGFloat {
+        let raw = host?.preferences.value(forKey: Self.miniPlayerScalePrefKey, default: 1.05) ?? 1.05
+        return CGFloat(min(1.35, max(0.75, raw)))
+    }
+
+    var miniPlayerScalePercentBinding: Binding<Double> {
+        Binding(
+            get: { Double(self.miniPlayerScale * 100.0).rounded() },
+            set: { newPct in
+                let clamped = min(135.0, max(75.0, newPct)) / 100.0
+                self.host?.preferences.setValue(clamped, forKey: Self.miniPlayerScalePrefKey)
+            }
+        )
+    }
+
+    var miniPlayerLeftAction: MiniPlayerSideAction {
+        let raw = host?.preferences.value(forKey: Self.miniPlayerLeftActionPrefKey, default: MiniPlayerSideAction.favorite.rawValue)
+            ?? MiniPlayerSideAction.favorite.rawValue
+        return MiniPlayerSideAction(rawValue: raw) ?? .favorite
+    }
+
+    var miniPlayerLeftActionBinding: Binding<MiniPlayerSideAction> {
+        Binding(
+            get: { self.miniPlayerLeftAction },
+            set: { self.host?.preferences.setValue($0.rawValue, forKey: Self.miniPlayerLeftActionPrefKey) }
+        )
+    }
+
+    var miniPlayerLeftAltAction: MiniPlayerSideAction {
+        let raw = host?.preferences.value(forKey: Self.miniPlayerLeftAltActionPrefKey, default: MiniPlayerSideAction.upNext.rawValue)
+            ?? MiniPlayerSideAction.upNext.rawValue
+        return MiniPlayerSideAction(rawValue: raw) ?? .upNext
+    }
+
+    var miniPlayerLeftAltActionBinding: Binding<MiniPlayerSideAction> {
+        Binding(
+            get: { self.miniPlayerLeftAltAction },
+            set: { self.host?.preferences.setValue($0.rawValue, forKey: Self.miniPlayerLeftAltActionPrefKey) }
+        )
+    }
+
+    var miniPlayerRightAction: MiniPlayerSideAction {
+        let raw = host?.preferences.value(forKey: Self.miniPlayerRightActionPrefKey, default: MiniPlayerSideAction.lyrics.rawValue)
+            ?? MiniPlayerSideAction.lyrics.rawValue
+        return MiniPlayerSideAction(rawValue: raw) ?? .lyrics
+    }
+
+    var miniPlayerRightActionBinding: Binding<MiniPlayerSideAction> {
+        Binding(
+            get: { self.miniPlayerRightAction },
+            set: { self.host?.preferences.setValue($0.rawValue, forKey: Self.miniPlayerRightActionPrefKey) }
+        )
+    }
+
+    var miniPlayerRightAltAction: MiniPlayerSideAction {
+        let raw = host?.preferences.value(forKey: Self.miniPlayerRightAltActionPrefKey, default: MiniPlayerSideAction.none.rawValue)
+            ?? MiniPlayerSideAction.none.rawValue
+        return MiniPlayerSideAction(rawValue: raw) ?? .none
+    }
+
+    var miniPlayerRightAltActionBinding: Binding<MiniPlayerSideAction> {
+        Binding(
+            get: { self.miniPlayerRightAltAction },
+            set: { self.host?.preferences.setValue($0.rawValue, forKey: Self.miniPlayerRightAltActionPrefKey) }
         )
     }
 
@@ -265,6 +413,10 @@ extension BetterLyricsDroplet: SettingsPaneProviding {
         [
             SettingsSearchEntry(title: "Keep shelf open while playing", keywords: ["lyrics", "shelf", "hold", "pin"]),
             SettingsSearchEntry(title: "Float pop-out window on top", keywords: ["lyrics", "window", "pop out", "float"]),
+            SettingsSearchEntry(title: "Mini player", keywords: ["mini player", "player", "artwork", "controls", "up next", "waveform"]),
+            SettingsSearchEntry(title: "Float mini player on top", keywords: ["mini player", "float", "pin", "always on top"]),
+            SettingsSearchEntry(title: "Mini player size", keywords: ["mini player", "size", "scale", "slider"]),
+            SettingsSearchEntry(title: "Mini player buttons", keywords: ["mini player", "buttons", "side", "favorite", "up next", "lyrics", "customize"]),
             SettingsSearchEntry(title: "Sources", keywords: ["apple music", "spotify", "kaset", "kasetplus", "lyrics"]),
             SettingsSearchEntry(title: "Credits", keywords: ["unison", "better lyrics", "lyricsplus", "lrclib", "providers", "attribution"]),
         ]

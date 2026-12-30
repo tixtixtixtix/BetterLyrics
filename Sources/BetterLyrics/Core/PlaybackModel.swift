@@ -56,6 +56,20 @@ public enum MediaSourceApp: String, CaseIterable, Codable, Sendable, Identifiabl
         }
     }
 
+    public var supportsLikeMutation: Bool {
+        switch self {
+        case .music, .kaset, .kasetPlus: return true
+        case .spotify: return false
+        }
+    }
+
+    public var supportsQueue: Bool {
+        switch self {
+        case .kaset, .kasetPlus, .music: return true
+        case .spotify: return false
+        }
+    }
+
     /// Whether the player pushes DistributedNotifications on track/play/pause changes.
     public var sendsDistributedNotifications: Bool {
         self == .music || self == .spotify
@@ -65,6 +79,59 @@ public enum MediaSourceApp: String, CaseIterable, Codable, Sendable, Identifiabl
     public var reportsQuantizedSeconds: Bool {
         false
     }
+}
+
+/// Customizable action assignable to either side slot flanking the Mini Player's transport controls
+/// (primary action and optional `Option (⌥)` alternate action).
+public enum MiniPlayerSideAction: String, CaseIterable, Codable, Hashable, Sendable, Identifiable {
+    case favorite
+    case upNext
+    case lyrics
+    case popOutLyrics
+    case seekBackward
+    case seekForward
+    case openPlayer
+    case none
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .favorite: return "Favorite / Like"
+        case .upNext: return "Up Next"
+        case .lyrics: return "Lyrics"
+        case .popOutLyrics: return "Pop-out lyrics"
+        case .seekBackward: return "Back 15 seconds"
+        case .seekForward: return "Forward 15 seconds"
+        case .openPlayer: return "Open music app"
+        case .none: return "None"
+        }
+    }
+
+    public var settingsIcon: String {
+        switch self {
+        case .favorite: return "star.fill"
+        case .upNext: return "list.bullet"
+        case .lyrics: return "quote.bubble"
+        case .popOutLyrics: return "macwindow"
+        case .seekBackward: return "gobackward.15"
+        case .seekForward: return "goforward.15"
+        case .openPlayer: return "arrow.up.forward.app"
+        case .none: return "minus.circle"
+        }
+    }
+}
+
+/// One upcoming item in the active player's Up Next queue.
+public struct QueueTrackItem: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let title: String
+    public let artist: String
+    public let artworkURL: URL?
+    /// 1-based queue or playlist index used to jump directly to this item.
+    public let queueIndex: Int
+    public let videoID: String?
+    public let canRemove: Bool
 }
 
 /// Raw snapshot captured from an active media source off the main actor.
@@ -79,6 +146,8 @@ struct MediaSnapshot: Sendable, Equatable {
     let playbackRate: Double
     let videoID: String?
     let canSeek: Bool
+    let artworkURLString: String?
+    let isLiked: Bool?
     let sentAt: Date
     let receivedAt: Date
 }
@@ -89,6 +158,9 @@ struct MediaSnapshot: Sendable, Equatable {
 @MainActor
 @Observable
 public final class LyricsPlaybackModel {
+    public nonisolated static let defaultAccentColor = Color(red: 0.88, green: 0.56, blue: 0.84)
+    public nonisolated static let defaultSecondaryAccentColor = Color(red: 0.96, green: 0.72, blue: 0.58)
+
     public var hasTrack = false
     public var title = ""
     public var artist = ""
@@ -99,6 +171,17 @@ public final class LyricsPlaybackModel {
     public var playbackRate = 1.0
     public var length = 0.0
     public var canSeek = false
+    public var isExplicit = false
+    public var isLiked = false
+    public var artworkImage: NSImage? {
+        didSet { artworkRevision &+= 1 }
+    }
+    /// Pre-blurred edge-clamped artwork computed once per track in CoreImage (100% opaque edges, 0% live blur CPU).
+    public var artworkBlurredImage: NSImage?
+    public var artworkAccentColor: Color = LyricsPlaybackModel.defaultAccentColor
+    public var artworkSecondaryColor: Color = LyricsPlaybackModel.defaultSecondaryAccentColor
+    public var upNextQueue: [QueueTrackItem] = []
+    public var isLoadingQueue = false
     public var lyrics: LyricsState = .idle {
         didSet { lyricsRevision &+= 1 }
     }
@@ -106,6 +189,9 @@ public final class LyricsPlaybackModel {
 
     /// Monotonic counter incremented whenever `lyrics` changes (avoids string-key hashing on hot paths).
     @ObservationIgnored public private(set) var lyricsRevision = 0
+
+    /// Monotonic counter incremented whenever `artworkImage` changes for progressive cross-fade transitions.
+    public private(set) var artworkRevision = 0
 
     /// Incremented only on explicit seeks, track changes, or large external clock snaps so paused views
     /// refresh cleanly without triggering full-tree invalidations during continuous playback.
@@ -118,6 +204,14 @@ public final class LyricsPlaybackModel {
     /// Non-observable high-precision playback anchor (read without invalidating the view tree).
     @ObservationIgnored public var position = 0.0
     @ObservationIgnored public var moment = Date.now
+
+    public var canLike: Bool {
+        sourceApp?.supportsLikeMutation ?? false
+    }
+
+    public var supportsQueue: Bool {
+        sourceApp?.supportsQueue ?? false
+    }
 
     public init() {}
 
