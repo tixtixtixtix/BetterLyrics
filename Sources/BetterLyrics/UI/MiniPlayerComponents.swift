@@ -49,11 +49,11 @@ enum MiniPlayerMotion {
     }
 }
 
-// MARK: - Pure-GPU CoreAnimation 7-Bar Live Waveform
+// MARK: - Apple-Native 6-Bar Live Audio Spectrum Waveform (Real System Audio Tap + Resting Dots)
 
-/// Smooth 7-bar live equalizer waveform driven 100% on the GPU via `CAKeyframeAnimation` on
-/// masked bar layers under a `CAGradientLayer`. Never resets animations when moving/morphing
-/// across player states, and collapses to idle heights (0% CPU) when paused, hidden, or stashed.
+/// Apple-native 6-bar live audio equalizer backed by real-time CoreAudio system audio FFT
+/// (`LiveAudioSpectrumTap`). Collapses cleanly into 6 circular dots whenever audio is paused
+/// or silent, and stops both the CoreAudio tap and DisplayLink immediately (0% idle CPU).
 struct LiveWaveformView: NSViewRepresentable {
     let isPlaying: Bool
     let isActive: Bool
@@ -69,10 +69,10 @@ struct LiveWaveformView: NSViewRepresentable {
         isActive: Bool,
         leadingColor: Color,
         trailingColor: Color? = nil,
-        barCount: Int = 7,
-        barWidth: CGFloat = 2.4,
+        barCount: Int = 6,
+        barWidth: CGFloat = 2.6,
         barSpacing: CGFloat = 2.2,
-        maxHeight: CGFloat = 24
+        maxHeight: CGFloat = 20
     ) {
         self.isPlaying = isPlaying
         self.isActive = isActive
@@ -109,7 +109,7 @@ struct LiveWaveformView: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ nsView: LiveWaveformNSView, coordinator: ()) {
-        nsView.stopAnimations()
+        nsView.teardown()
     }
 }
 
@@ -121,27 +121,23 @@ final class LiveWaveformNSView: NSView {
     private var barWidth: CGFloat
     private var barSpacing: CGFloat
     private var maxHeight: CGFloat
-    private var isCurrentlyAnimating = false
+
+    private let tapToken = UUID()
+    private var isRetainingTap = false
+    private var shouldAnimate = false
+    private var displayLink: CADisplayLink?
+    private var fallbackTimer: Timer?
+    private var lastFrameTime: CFTimeInterval = 0
+    private var smoothedLevels: [CGFloat]
     private var currentLeadingCG: CGColor?
     private var currentTrailingCG: CGColor?
-
-    private static let envelopes: [[CGFloat]] = [
-        [0.20, 0.42, 0.24, 0.36, 0.18, 0.32, 0.20],
-        [0.36, 0.72, 0.44, 0.64, 0.38, 0.56, 0.36],
-        [0.52, 0.88, 0.60, 0.94, 0.54, 0.78, 0.52],
-        [0.64, 1.00, 0.68, 0.92, 0.58, 1.00, 0.64],
-        [0.50, 0.82, 0.94, 0.56, 0.86, 0.62, 0.50],
-        [0.34, 0.66, 0.42, 0.74, 0.36, 0.58, 0.34],
-        [0.18, 0.40, 0.22, 0.34, 0.20, 0.30, 0.18],
-    ]
-    private static let durations: [CFTimeInterval] = [0.92, 0.78, 0.86, 0.70, 0.84, 0.76, 0.94]
-    private static let restingRatios: [CGFloat] = [0.22, 0.44, 0.70, 0.96, 0.70, 0.44, 0.22]
 
     init(barCount: Int, barWidth: CGFloat, barSpacing: CGFloat, maxHeight: CGFloat) {
         self.barCount = max(3, barCount)
         self.barWidth = barWidth
         self.barSpacing = barSpacing
         self.maxHeight = maxHeight
+        self.smoothedLevels = [CGFloat](repeating: 0, count: max(3, barCount))
         super.init(frame: .zero)
         wantsLayer = true
         layer?.masksToBounds = false
@@ -170,9 +166,18 @@ final class LiveWaveformNSView: NSView {
         return NSSize(width: totalW, height: maxHeight)
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil && (shouldAnimate || hasNonZeroBar()) {
+            startFrameLoop()
+        } else if window == nil {
+            stopFrameLoop()
+        }
+    }
+
     override func layout() {
         super.layout()
-        layoutBars(animated: false)
+        layoutBars()
     }
 
     func updateGeometry(barWidth: CGFloat, barSpacing: CGFloat, maxHeight: CGFloat) {
@@ -181,10 +186,7 @@ final class LiveWaveformNSView: NSView {
         self.barSpacing = barSpacing
         self.maxHeight = maxHeight
         invalidateIntrinsicContentSize()
-        layoutBars(animated: false)
-        if isCurrentlyAnimating {
-            startAnimations(forceRestart: true)
-        }
+        layoutBars()
     }
 
     func update(shouldAnimate: Bool, leading: NSColor, trailing: NSColor) {
@@ -194,73 +196,150 @@ final class LiveWaveformNSView: NSView {
             currentLeadingCG = lCG
             currentTrailingCG = tCG
             CATransaction.begin()
-            CATransaction.setAnimationDuration(0.28)
+            CATransaction.setAnimationDuration(0.24)
             gradientLayer.colors = [lCG, tCG]
             CATransaction.commit()
         }
 
-        if shouldAnimate != isCurrentlyAnimating {
-            isCurrentlyAnimating = shouldAnimate
+        if shouldAnimate != self.shouldAnimate {
+            self.shouldAnimate = shouldAnimate
             if shouldAnimate {
-                startAnimations(forceRestart: false)
+                if !isRetainingTap {
+                    isRetainingTap = true
+                    LiveAudioSpectrumTap.shared.retain(token: tapToken)
+                }
+                startFrameLoop()
             } else {
-                stopAnimations()
+                if isRetainingTap {
+                    isRetainingTap = false
+                    LiveAudioSpectrumTap.shared.release(token: tapToken)
+                }
+                // Keep DisplayLink running briefly until bars decay smoothly back into circular dots.
+                if hasNonZeroBar() {
+                    startFrameLoop()
+                } else {
+                    stopFrameLoop()
+                    layoutBars()
+                }
             }
         }
     }
 
-    func stopAnimations() {
-        isCurrentlyAnimating = false
-        CATransaction.begin()
-        CATransaction.setAnimationDuration(0.22)
-        for (idx, bar) in barLayers.enumerated() {
-            bar.removeAnimation(forKey: "wave")
-            let restRatio = Self.restingRatios[idx % Self.restingRatios.count]
-            let h = max(3.0, maxHeight * restRatio)
-            bar.bounds = CGRect(x: 0, y: 0, width: barWidth, height: h)
-            bar.cornerRadius = barWidth * 0.5
+    func teardown() {
+        shouldAnimate = false
+        if isRetainingTap {
+            isRetainingTap = false
+            LiveAudioSpectrumTap.shared.release(token: tapToken)
         }
-        CATransaction.commit()
+        stopFrameLoop()
+        for i in 0..<smoothedLevels.count { smoothedLevels[i] = 0 }
+        layoutBars()
     }
 
-    private func layoutBars(animated: Bool) {
+    private func hasNonZeroBar() -> Bool {
+        smoothedLevels.contains { $0 > 0.004 }
+    }
+
+    private func startFrameLoop() {
+        guard displayLink == nil && fallbackTimer == nil else { return }
+        lastFrameTime = CACurrentMediaTime()
+        if let win = window {
+            let link = win.displayLink(target: self, selector: #selector(handleTick))
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+            link.add(to: .main, forMode: .common)
+            displayLink = link
+        } else {
+            let timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.stepFrame()
+                }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            fallbackTimer = timer
+        }
+    }
+
+    private func stopFrameLoop() {
+        displayLink?.invalidate()
+        displayLink = nil
+        fallbackTimer?.invalidate()
+        fallbackTimer = nil
+    }
+
+    @objc private func handleTick() {
+        stepFrame()
+    }
+
+    private func stepFrame() {
+        let now = CACurrentMediaTime()
+        let dt = min(1.0 / 20.0, max(1.0 / 120.0, now - lastFrameTime))
+        lastFrameTime = now
+
+        let targets: [CGFloat]
+        if shouldAnimate {
+            let snap = LiveAudioSpectrumTap.shared.snapshot()
+            if snap.isLiveAvailable {
+                targets = (0..<barCount).map { idx in
+                    let srcIdx = min(snap.levels.count - 1, (idx * snap.levels.count) / max(1, barCount))
+                    return CGFloat(snap.levels[srcIdx])
+                }
+            } else {
+                // Organic multi-frequency fallback ONLY if CoreAudio tap failed to open.
+                targets = (0..<barCount).map { idx in
+                    let phase = now * (3.2 + Double(idx) * 0.55) + Double(idx) * 1.15
+                    let secondary = now * (5.1 - Double(idx) * 0.35) + Double(idx) * 2.1
+                    let raw = 0.5 + 0.32 * sin(phase) + 0.18 * sin(secondary)
+                    return CGFloat(max(0.08, min(0.88, raw)))
+                }
+            }
+        } else {
+            targets = [CGFloat](repeating: 0, count: barCount)
+        }
+
+        // Frame-rate-independent fast attack / silky Apple decay toward target (or circular dots).
+        let attackRate = CGFloat(1.0 - exp(-dt * 28.0))
+        let decayRate = CGFloat(1.0 - exp(-dt * 11.5))
+        var anyActive = false
+
+        for i in 0..<barCount {
+            let target = targets[i]
+            let cur = smoothedLevels[i]
+            let factor = target > cur ? attackRate : decayRate
+            var next = cur + (target - cur) * factor
+            if next < 0.003 && target == 0 {
+                next = 0
+            }
+            smoothedLevels[i] = next
+            if next > 0.003 { anyActive = true }
+        }
+
+        layoutBars()
+
+        if !shouldAnimate && !anyActive {
+            stopFrameLoop()
+        }
+    }
+
+    private func layoutBars() {
         let totalW = CGFloat(barCount) * barWidth + CGFloat(max(0, barCount - 1)) * barSpacing
         let startX = (bounds.width - totalW) * 0.5 + barWidth * 0.5
         let midY = bounds.height * 0.5
+        let dotH = barWidth
+        let travel = max(0, maxHeight - dotH)
 
         CATransaction.begin()
-        CATransaction.setDisableActions(!animated)
+        CATransaction.setDisableActions(true)
         gradientLayer.frame = bounds
         maskContainer.frame = bounds
         for (idx, bar) in barLayers.enumerated() {
             let x = startX + CGFloat(idx) * (barWidth + barSpacing)
+            let level = idx < smoothedLevels.count ? smoothedLevels[idx] : 0
+            let h = dotH + level * travel
             bar.position = CGPoint(x: x, y: midY)
-            if !isCurrentlyAnimating {
-                let restRatio = Self.restingRatios[idx % Self.restingRatios.count]
-                let h = max(3.0, maxHeight * restRatio)
-                bar.bounds = CGRect(x: 0, y: 0, width: barWidth, height: h)
-            }
+            bar.bounds = CGRect(x: 0, y: 0, width: barWidth, height: h)
             bar.cornerRadius = barWidth * 0.5
         }
         CATransaction.commit()
-    }
-
-    private func startAnimations(forceRestart: Bool) {
-        for (idx, bar) in barLayers.enumerated() {
-            if !forceRestart && bar.animation(forKey: "wave") != nil { continue }
-            let env = Self.envelopes[idx % Self.envelopes.count]
-            let heights = env.map { max(3.0, maxHeight * $0) }
-            let anim = CAKeyframeAnimation(keyPath: "bounds.size.height")
-            anim.values = heights
-            anim.duration = Self.durations[idx % Self.durations.count]
-            anim.beginTime = CACurrentMediaTime() - Double(idx) * 0.14
-            anim.repeatCount = .infinity
-            anim.calculationMode = .cubic
-            anim.isRemovedOnCompletion = false
-            bar.bounds = CGRect(x: 0, y: 0, width: barWidth, height: heights[0])
-            bar.cornerRadius = barWidth * 0.5
-            bar.add(anim, forKey: "wave")
-        }
     }
 }
 
@@ -575,13 +654,15 @@ struct ProgressiveFadeArtworkView: View {
 
 struct ExplicitBadgeView: View {
     let usePlusLighter: Bool
+    var usesDarkSurface: Bool = false
     var scale: CGFloat = 1.0
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
+        let onDark = usePlusLighter || usesDarkSurface || colorScheme == .dark
         let fg: Color = usePlusLighter
             ? Color.white.opacity(0.84)
-            : (colorScheme == .dark ? Color.white.opacity(0.92) : Color.black.opacity(0.76))
+            : (onDark ? Color.white.opacity(0.92) : Color.black.opacity(0.76))
 
         Image(systemName: "e.square.fill")
             .font(.system(size: 13.5 * scale, weight: .semibold))
@@ -594,12 +675,15 @@ struct ExplicitBadgeView: View {
 // MARK: - Isolated Low-CPU Solid-Color Progress Bar & Timestamps
 
 /// Isolated leaf progress bar & tabular timestamps (`1:00` / `-2:00`) using a calm 4 Hz timeline
-/// ONLY while playing and visible. Renders a clean SOLID single color (never a gradient).
+/// ONLY while playing and visible. Renders a clean SOLID single color (never a gradient), and
+/// automatically switches to a crisp non-opaque grey when the backdrop exceeds RGB (230, 230, 230).
 struct MiniPlayerProgressBar: View {
     let song: LyricsPlaybackModel
     let isActive: Bool
     let solidFillColor: Color?
     let usePlusLighter: Bool
+    var usesDarkSurface: Bool = false
+    var useGreyOnLightBackdrop: Bool = false
     var isThinTrack: Bool = false
     var scale: CGFloat = 1.0
     let onSeek: (Double) -> Void
@@ -608,6 +692,10 @@ struct MiniPlayerProgressBar: View {
     @State private var isScrubbing = false
     @State private var scrubFraction: Double = 0
     @State private var isHovered = false
+
+    private var effectivePlusLighter: Bool {
+        usePlusLighter && !useGreyOnLightBackdrop
+    }
 
     var body: some View {
         let _ = song.seekRevision
@@ -627,7 +715,7 @@ struct MiniPlayerProgressBar: View {
                 Text(Self.formatTime(displayPos))
                     .font(.system(size: 10.5 * scale, weight: .medium).monospacedDigit())
                     .foregroundStyle(labelColor)
-                    .blendMode(usePlusLighter ? .plusLighter : .normal)
+                    .blendMode(effectivePlusLighter ? .plusLighter : .normal)
                     .frame(minWidth: 28 * scale, alignment: .leading)
 
                 GeometryReader { geo in
@@ -639,7 +727,7 @@ struct MiniPlayerProgressBar: View {
                     ZStack(alignment: .leading) {
                         Capsule(style: .continuous)
                             .fill(trackBackgroundColor)
-                            .blendMode(usePlusLighter ? .plusLighter : .normal)
+                            .blendMode(effectivePlusLighter ? .plusLighter : .normal)
                             .frame(height: trackH)
 
                         Capsule(style: .continuous)
@@ -674,32 +762,45 @@ struct MiniPlayerProgressBar: View {
                 Text("-\(Self.formatTime(remaining))")
                     .font(.system(size: 10.5 * scale, weight: .medium).monospacedDigit())
                     .foregroundStyle(labelColor)
-                    .blendMode(usePlusLighter ? .plusLighter : .normal)
+                    .blendMode(effectivePlusLighter ? .plusLighter : .normal)
                     .frame(minWidth: 34 * scale, alignment: .trailing)
             }
             .frame(height: 18 * scale)
         }
     }
 
+    private var onDarkSurface: Bool {
+        usePlusLighter || usesDarkSurface || colorScheme == .dark
+    }
+
     private var labelColor: Color {
-        if usePlusLighter {
+        if useGreyOnLightBackdrop {
+            return Color(red: 0.28, green: 0.28, blue: 0.31).opacity(0.72)
+        }
+        if effectivePlusLighter {
             return Color.white.opacity(0.62)
         }
-        return (colorScheme == .dark ? Color.white : Color.black).opacity(0.50)
+        return (onDarkSurface ? Color.white : Color.black).opacity(0.54)
     }
 
     private var trackBackgroundColor: Color {
-        if usePlusLighter {
+        if useGreyOnLightBackdrop {
+            return Color(red: 0.36, green: 0.36, blue: 0.39).opacity(0.24)
+        }
+        if effectivePlusLighter {
             return Color.white.opacity(0.24)
         }
-        return (colorScheme == .dark ? Color.white : Color.black).opacity(0.24)
+        return (onDarkSurface ? Color.white : Color.black).opacity(0.24)
     }
 
     private var fillColor: Color {
+        if useGreyOnLightBackdrop {
+            return Color(red: 0.36, green: 0.36, blue: 0.39).opacity(0.68)
+        }
         if let solidFillColor {
             return solidFillColor
         }
-        return Color.white.opacity(usePlusLighter ? 0.96 : 0.90)
+        return Color.white.opacity(effectivePlusLighter ? 0.96 : 0.90)
     }
 
     static func formatTime(_ seconds: Double) -> String {
@@ -721,6 +822,7 @@ struct MiniPlayerGlyphButton: View {
     let foreground: Color
     let usePlusLighter: Bool
     var highlightUsesPlusLighter: Bool = false
+    var usesDarkSurface: Bool = false
     let isDisabled: Bool
     let helpText: String
     let action: () -> Void
@@ -729,7 +831,7 @@ struct MiniPlayerGlyphButton: View {
     @State private var isPressed = false
 
     private var highlightBase: Color {
-        highlightUsesPlusLighter ? .white : (colorScheme == .dark ? .white : .black)
+        (highlightUsesPlusLighter || usesDarkSurface || colorScheme == .dark) ? .white : .black
     }
 
     var body: some View {
@@ -778,6 +880,7 @@ struct MiniPlayerSideSlotButton: View {
     let isUpNextActive: Bool
     let isPopOutOpen: Bool
     let usePlusLighter: Bool
+    var usesDarkSurface: Bool = false
     let scale: CGFloat
     let onTrigger: (MiniPlayerSideAction) -> Void
 
@@ -868,8 +971,12 @@ struct MiniPlayerSideSlotButton: View {
         return base
     }
 
+    private var onDarkSurface: Bool {
+        usePlusLighter || usesDarkSurface || colorScheme == .dark
+    }
+
     private var baseInk: Color {
-        usePlusLighter ? .white : (colorScheme == .dark ? .white : .black)
+        onDarkSurface ? .white : .black
     }
 
     private var iconColor: Color {
@@ -878,7 +985,7 @@ struct MiniPlayerSideSlotButton: View {
         }
         // Both activated and unactivated side buttons share the same calm translucent ink
         // matching the timer numbers; filled vs outlined symbols distinguish active state.
-        return baseInk.opacity(usePlusLighter ? 0.64 : (colorScheme == .dark ? 0.62 : 0.54))
+        return baseInk.opacity(usePlusLighter ? 0.64 : (onDarkSurface ? 0.62 : 0.54))
     }
 
     var body: some View {

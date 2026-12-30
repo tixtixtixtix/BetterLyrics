@@ -241,6 +241,10 @@ public final class LyricsPlaybackModel {
     public var artworkBlurredImage: NSImage?
     /// Official Apple Music square animated album cover video URL (`.mp4` / `.m3u8`), when available.
     public var artworkVideoURL: URL?
+    /// True strictly when the blurred bottom backdrop behind the progress bar exceeds RGB (230, 230, 230) on all 3 channels.
+    public var isLightProgressBackdrop = false
+    /// True strictly when the extracted artwork accent exceeds RGB (230, 230, 230) on all 3 channels.
+    public var isAccentVeryLight = false
     public var artworkAccentColor: Color = LyricsPlaybackModel.defaultAccentColor
     public var artworkSecondaryColor: Color = LyricsPlaybackModel.defaultSecondaryAccentColor
     public var upNextQueue: [QueueTrackItem] = []

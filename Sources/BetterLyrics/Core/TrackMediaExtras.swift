@@ -20,6 +20,10 @@ enum TrackMediaExtras {
         let secondaryColor: Color
         let pixelWidth: Int
         let pixelHeight: Int
+        /// `true` only when the average sRGB behind the Expanded progress bar exceeds (230, 230, 230) on all 3 channels.
+        let isLightBottomBackdrop: Bool
+        /// `true` only when the extracted primary accent exceeds (230, 230, 230) on all 3 sRGB channels.
+        let isAccentVeryLight: Bool
 
         var isLowResolution: Bool {
             min(pixelWidth, pixelHeight) < 300
@@ -438,14 +442,69 @@ enum TrackMediaExtras {
         let pxH = cg?.height ?? Int(image.size.height)
         let (primary, secondary) = extractVibrantGradientColors(from: image)
         let blurred = makeEdgeClampedBlurredArtwork(from: image) ?? image
+        let lightBottom = isBottomBandAboveRGB230(in: blurred)
+        let accentLight = isColorAboveRGB230(primary)
         return ResolvedArtwork(
             image: image,
             blurredImage: blurred,
             primaryColor: primary,
             secondaryColor: secondary,
             pixelWidth: pxW,
-            pixelHeight: pxH
+            pixelHeight: pxH,
+            isLightBottomBackdrop: lightBottom,
+            isAccentVeryLight: accentLight
         )
+    }
+
+    /// Samples the bottom band behind the Expanded progress bar (`y: 72%...96%`) in sRGB 0...255
+    /// and returns `true` strictly when R > 230 AND G > 230 AND B > 230.
+    private static func isBottomBandAboveRGB230(in image: NSImage) -> Bool {
+        guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            return false
+        }
+        let width = 32
+        let height = 32
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return false
+        }
+        ctx.interpolationQuality = .low
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        // In CGContext origin is bottom-left, so y=0...9 covers the bottom ~30% of the image.
+        var rSum = 0.0, gSum = 0.0, bSum = 0.0, count = 0.0
+        for row in 1..<10 {
+            for col in 2..<(width - 2) {
+                let idx = (row * width + col) * 4
+                let a = Double(pixels[idx + 3])
+                guard a > 128 else { continue }
+                let invA = 255.0 / a
+                rSum += min(255.0, Double(pixels[idx]) * invA)
+                gSum += min(255.0, Double(pixels[idx + 1]) * invA)
+                bSum += min(255.0, Double(pixels[idx + 2]) * invA)
+                count += 1
+            }
+        }
+        guard count > 0 else { return false }
+        let avgR = rSum / count
+        let avgG = gSum / count
+        let avgB = bSum / count
+        return avgR > 230.0 && avgG > 230.0 && avgB > 230.0
+    }
+
+    private static func isColorAboveRGB230(_ color: Color) -> Bool {
+        guard let ns = NSColor(color).usingColorSpace(.sRGB) else { return false }
+        return (ns.redComponent * 255.0) > 230.0
+            && (ns.greenComponent * 255.0) > 230.0
+            && (ns.blueComponent * 255.0) > 230.0
     }
 
     /// Creates a lush, recognizable, 100%-opaque edge-clamped blurred version of the album cover

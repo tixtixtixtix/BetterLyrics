@@ -1793,7 +1793,94 @@ struct MiniPlayerRootView: View {
     var body: some View {
         let pad = controller != nil ? MiniPlayerWindowController.shadowPad : 0
         let canvas = presentation.canvasSize
-        let m = presentation.morphLevel
+        let collapsed = presentation.isCollapsedForIdle
+
+        MiniPlayerMorphStage(
+            morphLevel: presentation.morphLevel,
+            compactLyricsProgress: presentation.compactLyricsProgress,
+            expandedOverlayProgress: presentation.expandedOverlayProgress,
+            cardExtraOffsetY: presentation.cardExtraOffsetY,
+            droplet: droplet,
+            presentation: presentation,
+            browseState: browseState,
+            interactionFeedback: interactionFeedback,
+            controller: controller,
+            isCardHovered: $isCardHovered,
+            isMiniWaveformHovered: $isMiniWaveformHovered,
+            isMiniPausePressed: $isMiniPausePressed
+        )
+        .opacity(collapsed ? 0.0 : 1.0)
+        .allowsHitTesting(!collapsed)
+        .frame(width: canvas.width, height: canvas.height, alignment: presentation.cardAnchorBottom ? .bottom : .top)
+        .padding(pad)
+        .frame(
+            width: canvas.width + pad * 2,
+            height: canvas.height + pad * 2,
+            alignment: .center
+        )
+    }
+}
+
+/// 120 Hz `Animatable` stage so BOTH interactive trackpad gestures AND discrete `withAnimation(.spring)`
+/// transitions evaluate every interpolated frame of `morphLevel`, `compactLyricsProgress`,
+/// `expandedOverlayProgress`, and `cardExtraOffsetY` — guaranteeing lush concentric cropping corners,
+/// stationary directional rise-and-blur headers, and zero progress-bar/title stutter or jumps.
+private struct MiniPlayerMorphStage: View, Animatable {
+    var morphLevel: CGFloat
+    var compactLyricsProgress: CGFloat
+    var expandedOverlayProgress: CGFloat
+    var cardExtraOffsetY: CGFloat
+
+    @ObservedObject var droplet: BetterLyricsDroplet
+    let presentation: MiniPlayerPresentationState
+    let browseState: LyricsBrowseState
+    let interactionFeedback: LyricsInteractionFeedback
+    let controller: MiniPlayerWindowController?
+
+    @Binding var isCardHovered: Bool
+    @Binding var isMiniWaveformHovered: Bool
+    @Binding var isMiniPausePressed: Bool
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    nonisolated var animatableData: AnimatablePair<
+        AnimatablePair<CGFloat, CGFloat>,
+        AnimatablePair<CGFloat, CGFloat>
+    > {
+        get {
+            AnimatablePair(
+                AnimatablePair(morphLevel, compactLyricsProgress),
+                AnimatablePair(expandedOverlayProgress, cardExtraOffsetY)
+            )
+        }
+        set {
+            morphLevel = newValue.first.first
+            compactLyricsProgress = newValue.first.second
+            expandedOverlayProgress = newValue.second.first
+            cardExtraOffsetY = newValue.second.second
+        }
+    }
+
+    private var song: LyricsPlaybackModel { droplet.controller.song }
+    private var isStashed: Bool { presentation.stashedEdge != nil }
+    private var isLiveActive: Bool {
+        (controller == nil || (droplet.isMiniPlayerOpen && !presentation.isCollapsedForIdle)) && !isStashed
+    }
+    private var hasAvailableLyrics: Bool {
+        guard song.hasTrack else { return false }
+        if case .loaded(let lines, _, _) = song.lyrics, !lines.isEmpty {
+            return true
+        }
+        return false
+    }
+
+    private func lerp(_ a: CGFloat, _ b: CGFloat, _ t: CGFloat) -> CGFloat {
+        a + (b - a) * t
+    }
+
+    var body: some View {
+        let canvas = presentation.canvasSize
+        let m = morphLevel
         let collapsed = presentation.isCollapsedForIdle
 
         // Volume-preserving squash & stretch overshoot: stretching taller narrows width by half as much
@@ -1824,7 +1911,7 @@ struct MiniPlayerRootView: View {
                     .transition(.opacity)
             } else {
                 unifiedCardView(morphLevel: m, renderOuterShadow: true)
-                    .offset(y: presentation.cardExtraOffsetY)
+                    .offset(y: cardExtraOffsetY)
                     .scaleEffect(
                         x: scaleX,
                         y: scaleY,
@@ -1833,15 +1920,7 @@ struct MiniPlayerRootView: View {
                     .transition(.opacity)
             }
         }
-        .opacity(collapsed ? 0.0 : 1.0)
-        .allowsHitTesting(!collapsed)
         .frame(width: canvas.width, height: canvas.height, alignment: presentation.cardAnchorBottom ? .bottom : .top)
-        .padding(pad)
-        .frame(
-            width: canvas.width + pad * 2,
-            height: canvas.height + pad * 2,
-            alignment: .center
-        )
     }
 
     // MARK: - Native Apple Picture-in-Picture Stashed Edge Tab
@@ -1929,8 +2008,8 @@ struct MiniPlayerRootView: View {
         let sc = presentation.scale
         let t01 = min(1.0, max(0.0, m))           // 0 = Mini, 1 = Compact
         let t12 = min(1.0, max(0.0, m - 1.0))     // 0 = Compact, 1 = Expanded
-        let s = min(1.0, max(0.0, presentation.expandedOverlayProgress))
-        let cL = min(1.0, max(0.0, presentation.compactLyricsProgress))
+        let s = min(1.0, max(0.0, expandedOverlayProgress))
+        let cL = min(1.0, max(0.0, compactLyricsProgress))
 
         let cardW = (MiniPlayerSizeTier.baseWidth * sc).rounded()
         let miniH = MiniPlayerSizeTier.baseMiniHeight * sc
@@ -1948,87 +2027,69 @@ struct MiniPlayerRootView: View {
         let isMostlyExpanded = (t12 > 0.5)
         let isMostlyMini = (t01 < 0.35)
         let submode = presentation.expandedSubmode
+        let usesDarkSurface = false
+        let compactOnDark = (colorScheme == .dark)
 
-        // Apple HIG concentric coordinates (innerCornerRadius = outerCornerRadius - padding)
+        // Apple HIG concentric cropping curve: keeps lush ~21–24pt rounded corners and clean
+        // top-left inset during mid-morph, settling flush at Expanded Hero without a sharp-corner phase!
         let m01ArtX = lerp(12 * sc, 14 * sc, t01)
         let m01ArtY = lerp(12 * sc, compactBaseY + 14 * sc, t01)
         let m01ArtDim = lerp(48 * sc, 50 * sc, t01)
-        let m01ArtR = lerp(9 * sc, 10 * sc, t01)
+        let m01ArtR = lerp(10 * sc, 11 * sc, t01)
 
         let expArtX = lerp(0, 15 * sc, s)
         let expArtY = lerp(0, 15 * sc, s)
         let expArtDim = lerp(cardW, 46 * sc, s)
-        let expArtR = lerp(0, 11 * sc, s)
+        let expArtR = lerp(25 * sc, 11 * sc, s)
 
-        let artX = lerp(m01ArtX, expArtX, t12)
-        let artY = lerp(m01ArtY, expArtY, t12)
+        let insetCurve = pow(t12, 1.85)
+        let cornerCurve = pow(t12, 0.55)
+        let artX = lerp(m01ArtX, expArtX, insetCurve)
+        let artY = lerp(m01ArtY, expArtY, insetCurve)
         let artDim = lerp(m01ArtDim, expArtDim, t12)
-        let artR = lerp(m01ArtR, expArtR, t12)
-        let heroBottomFade = Double(min(1.0, t12 * 1.15) * (1.0 - s))
+        let artR = lerp(m01ArtR, expArtR, cornerCurve)
+        // Keep crisp rounded bottom corners during cropping; only melt the bottom edge near full Hero.
+        let heroBottomFade = Double(min(1.0, max(0.0, (t12 - 0.84) / 0.16)) * (1.0 - s))
 
-        // Stationary blur-and-fade cross-dissolve for Title & Live Waveform between Compact,
-        // Expanded Artwork, and Expanded Lyrics/Up Next (never slides across artwork or lyrics!).
+        // Stationary disjoint reveal buckets for Title & Live Waveform (evaluated every 120 Hz frame by Animatable):
+        // Compact drifts UP while blurring out; Expanded rises UP from below while unblurring in.
+        let travel: CGFloat = LyricsMotion.isReduced ? 0 : 10 * sc
+        let compactReveal = min(1.0, max(0.0, 1.0 - t12 / 0.46))
+        let compactBlur: CGFloat = LyricsMotion.isReduced ? 0 : (1.0 - compactReveal) * 7.0
+        let compactShiftY: CGFloat = -(1.0 - compactReveal) * travel
+
+        let expTierEnter = min(1.0, max(0.0, (t12 - 0.54) / 0.46))
+        let heroSubReveal = min(1.0, max(0.0, 1.0 - s / 0.46))
+        let expHeroReveal = expTierEnter * heroSubReveal
+        let expHeroBlur: CGFloat = LyricsMotion.isReduced ? 0 : (1.0 - expHeroReveal) * 7.0
+        let expHeroShiftY: CGFloat = (1.0 - expTierEnter) * travel - (1.0 - heroSubReveal) * travel
+
+        let subModeReveal = min(1.0, max(0.0, (s - 0.54) / 0.46))
+        let expSubReveal = expTierEnter * subModeReveal
+        let expSubBlur: CGFloat = LyricsMotion.isReduced ? 0 : (1.0 - expSubReveal) * 7.0
+        let expSubShiftY: CGFloat = (1.0 - expSubReveal) * travel
+
         let m01MetaX = lerp(72 * sc, 76 * sc, t01)
         let m01MetaY = lerp(18 * sc, compactBaseY + 20 * sc, t01)
         let m01WaveY = lerp(18 * sc, compactBaseY + 21 * sc, t01)
-
-        let inExpandedHero = (s <= 0.5)
-        let expMetaX: CGFloat = inExpandedHero ? (16 * sc) : (72 * sc)
-        let expMetaY: CGFloat = inExpandedHero ? (262 * sc) : (19 * sc)
-        let expWaveY: CGFloat = inExpandedHero ? (263 * sc) : (20 * sc)
-
-        let metaX: CGFloat = isMostlyExpanded ? expMetaX : m01MetaX
-        let metaY: CGFloat = isMostlyExpanded ? expMetaY : m01MetaY
-        let metaWidth = max(72 * sc, cardW - metaX - 54 * sc)
-        let titleFontSize: CGFloat = (isMostlyExpanded ? 15.0 : 14.5) * sc
-        let artistFontSize: CGFloat = (isMostlyExpanded ? 13.0 : 12.5) * sc
-        let explicitAlpha = Double(min(1.0, max(0.0, (t01 - 0.25) / 0.55)))
-
         let waveBox = 36 * sc
         let waveX = cardW - 14 * sc - waveBox
-        let waveY: CGFloat = isMostlyExpanded ? expWaveY : m01WaveY
+        let explicitAlpha = Double(min(1.0, max(0.0, (t01 - 0.25) / 0.55)))
 
-        let headerReveal: CGFloat = {
-            if !isMostlyExpanded {
-                return min(1.0, max(0.0, 1.0 - t12 / 0.46))
-            }
-            let tierFade = min(1.0, max(0.0, (t12 - 0.54) / 0.46))
-            let subFade: CGFloat = inExpandedHero
-                ? min(1.0, max(0.0, 1.0 - s / 0.46))
-                : min(1.0, max(0.0, (s - 0.54) / 0.46))
-            return tierFade * subFade
-        }()
-        let headerBlur: CGFloat = LyricsMotion.isReduced ? 0 : (1.0 - headerReveal) * 7.0
-        let headerShiftY: CGFloat = {
-            guard !LyricsMotion.isReduced else { return 0 }
-            let travel: CGFloat = 10 * sc
-            if !isMostlyExpanded {
-                // Leaving Compact → Expanded: moves up slightly while fading & blurring out.
-                return -(1.0 - headerReveal) * travel
-            }
-            let tierFade = min(1.0, max(0.0, (t12 - 0.54) / 0.46))
-            if inExpandedHero {
-                let subFade = min(1.0, max(0.0, 1.0 - s / 0.46))
-                // Arriving in Expanded: starts slightly down (+travel) and rises up into place.
-                // Leaving toward Lyrics/Up Next: drifts up slightly (-travel) as it fades out.
-                return (1.0 - tierFade) * travel - (1.0 - subFade) * travel
-            } else {
-                // Arriving in Expanded Lyrics/Up Next: starts slightly down and rises up into place.
-                return (1.0 - headerReveal) * travel
-            }
-        }()
-
+        // Matched exact bottom distances (79pt progress, 50pt transport) across Compact & Expanded
+        // so controls stay rock-solid with zero jump during upward growth!
         let controlsAlpha = Double(min(1.0, max(0.0, (t01 - 0.16) / 0.84)))
         let controlsScale: CGFloat = LyricsMotion.isReduced ? 1.0 : (0.96 + 0.04 * CGFloat(controlsAlpha))
-        let progressY = lerp(lerp(52 * sc, compactBaseY + 77 * sc, t01), 314 * sc, t12)
-        let transportY = lerp(lerp(74 * sc, compactBaseY + 104 * sc, t01), 342 * sc, t12)
+        let progressY = lerp(lerp(52 * sc, compactBaseY + 75 * sc, t01), 317 * sc, t12)
+        let transportY = lerp(lerp(74 * sc, compactBaseY + 104 * sc, t01), 346 * sc, t12)
 
-        let titleInk: Color = isMostlyExpanded
-            ? Color.white.opacity(song.hasTrack ? 0.98 : 0.68)
-            : (colorScheme == .dark ? Color.white : Color.black).opacity(song.hasTrack ? 0.96 : 0.62)
-        let artistInk: Color = isMostlyExpanded
-            ? Color.white.opacity(0.68)
-            : (colorScheme == .dark ? Color.white : Color.black).opacity(0.54)
+        let compactTitleInk: Color = (compactOnDark ? Color.white : Color.black).opacity(song.hasTrack ? 0.96 : 0.62)
+        let compactArtistInk: Color = (compactOnDark ? Color.white : Color.black).opacity(0.54)
+        let expTitleInk: Color = Color.white.opacity(song.hasTrack ? 0.98 : 0.68)
+        let expArtistInk: Color = Color.white.opacity(0.68)
+
+        let useGreyProgressOnWhite: Bool = (isMostlyExpanded && s < 0.45 && song.isLightProgressBackdrop)
+            || (!isMostlyExpanded && !compactOnDark && song.isAccentVeryLight)
 
         ZStack(alignment: .topLeading) {
             // LAYER 0: Pure Droppy Panel Surface (constant settled cornerRadius — zero 120Hz glass flicker)
@@ -2094,7 +2155,7 @@ struct MiniPlayerRootView: View {
                         browseState: browseState,
                         interactionFeedback: interactionFeedback,
                         isOpen: isLiveActive,
-                        inkBase: nil,
+                        inkBase: usesDarkSurface ? .white : nil,
                         fontScale: LyricsLayout.miniPlayerFontScale * sc,
                         dragController: nil,
                         onRetry: { droplet.controller.retryLyrics() },
@@ -2108,7 +2169,7 @@ struct MiniPlayerRootView: View {
                     .allowsHitTesting(lyricsOpacity > 0.6 && !isStashed)
 
                     Rectangle()
-                        .fill((colorScheme == .dark ? Color.white : Color.black).opacity(0.14 * lyricsOpacity))
+                        .fill((compactOnDark ? Color.white : Color.black).opacity(0.14 * lyricsOpacity))
                         .frame(width: cardW - 28 * sc, height: 1)
                         .offset(x: 14 * sc, y: dividerY)
                         .allowsHitTesting(false)
@@ -2144,94 +2205,170 @@ struct MiniPlayerRootView: View {
                     .allowsHitTesting(overlayAlpha > 0.6 && !isStashed)
                 }
 
-                // Persistent Single Track Meta (fades and blurs in place when switching to/from Expanded)
-                VStack(alignment: .leading, spacing: 2 * sc) {
-                    HStack(spacing: 5 * sc) {
-                        Text(song.hasTrack ? song.title : "Nothing Playing")
-                            .font(.system(size: titleFontSize, weight: .semibold))
-                            .foregroundStyle(titleInk)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
+                // STATIONARY HEADER SLOT 1: Mini & Compact (drifts up while fading & blurring out into Expanded)
+                if compactReveal > 0.005 {
+                    let compactMetaW = max(72 * sc, cardW - m01MetaX - 54 * sc)
+                    headerMetaView(
+                        titleSize: 14.5 * sc,
+                        artistSize: 12.5 * sc,
+                        titleInk: compactTitleInk,
+                        artistInk: compactArtistInk,
+                        usePlusLighter: false,
+                        usesDarkSurface: usesDarkSurface,
+                        explicitAlpha: explicitAlpha,
+                        scale: sc
+                    )
+                    .frame(width: compactMetaW, alignment: .leading)
+                    .opacity(Double(compactReveal))
+                    .blur(radius: compactBlur)
+                    .offset(x: m01MetaX, y: m01MetaY + compactShiftY)
+                    .allowsHitTesting(false)
+                    .id("meta-compact")
 
-                        if explicitAlpha > 0.02 && song.hasTrack && song.isExplicit {
-                            ExplicitBadgeView(usePlusLighter: isMostlyExpanded, scale: sc)
-                                .opacity(explicitAlpha)
+                    let showMiniPause = isMostlyMini && (isCardHovered || isMiniWaveformHovered) && song.hasTrack && !isStashed
+                    ZStack {
+                        LiveWaveformView(
+                            isPlaying: song.isPlaying,
+                            isActive: isLiveActive,
+                            leadingColor: song.artworkSecondaryColor,
+                            trailingColor: song.artworkAccentColor,
+                            barCount: 6,
+                            barWidth: 2.6 * sc,
+                            barSpacing: 2.2 * sc,
+                            maxHeight: 20 * sc
+                        )
+                        .frame(width: 28 * sc, height: 22 * sc)
+                        .blur(radius: showMiniPause ? 3.5 : 0)
+                        .opacity(showMiniPause ? 0.42 : 1.0)
+
+                        if showMiniPause {
+                            let miniHighlightBase: Color = compactOnDark ? .white : .black
+                            ZStack {
+                                Circle()
+                                    .fill(miniHighlightBase.opacity(isMiniPausePressed ? 0.16 : 0.0))
+                                    .frame(width: waveBox, height: waveBox)
+                                    .scaleEffect(isMiniPausePressed ? 1.0 : 0.78)
+
+                                Image(systemName: song.isPlaying ? "pause.fill" : "play.fill")
+                                    .font(.system(size: 16.5 * sc, weight: .bold))
+                                    .foregroundStyle(miniHighlightBase)
+                                    .contentTransition(.symbolEffect(.replace))
+                                    .shadow(color: Color.black.opacity(0.45), radius: 4, y: 1)
+                            }
+                            .scaleEffect(isMiniPausePressed ? 0.86 : 1.0)
+                            .animation(.spring(response: 0.22, dampingFraction: 0.72), value: isMiniPausePressed)
+                            .transition(.opacity.combined(with: .scale(scale: 0.85)))
                         }
                     }
-
-                    Text(song.hasTrack ? (song.artist.isEmpty ? "Unknown Artist" : song.artist) : "Apple Music · Spotify · Kaset")
-                        .font(.system(size: artistFontSize, weight: .medium))
-                        .foregroundStyle(artistInk)
-                        .blendMode(isMostlyExpanded ? .plusLighter : .normal)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                    .frame(width: waveBox, height: waveBox)
+                    .opacity(Double(compactReveal))
+                    .blur(radius: compactBlur)
+                    .overlay {
+                        if isMostlyMini && song.hasTrack && !isStashed {
+                            MiniPlayerClickCatcher(
+                                helpText: song.isPlaying ? "Pause" : "Play",
+                                isEnabled: true,
+                                onHoverChanged: { isMiniWaveformHovered = $0 },
+                                onPressChanged: { isMiniPausePressed = $0 },
+                                onClick: { droplet.controller.togglePlayPause() }
+                            )
+                        }
+                    }
+                    .animation(.easeOut(duration: 0.15), value: showMiniPause)
+                    .offset(x: waveX, y: m01WaveY + compactShiftY)
+                    .id("wave-compact")
                 }
-                .frame(width: metaWidth, alignment: .leading)
-                .opacity(Double(headerReveal))
-                .blur(radius: headerBlur)
-                .offset(x: metaX, y: metaY + headerShiftY)
-                .allowsHitTesting(false)
 
-                // Persistent Single 7-Bar Live Waveform (fades and blurs in place when switching to/from Expanded)
-                let showMiniPause = isMostlyMini && (isCardHovered || isMiniWaveformHovered) && song.hasTrack && !isStashed
-                ZStack {
+                // STATIONARY HEADER SLOT 2: Expanded Artwork Hero (rises from below while unblurring into place)
+                if expHeroReveal > 0.005 {
+                    let heroMetaX: CGFloat = 16 * sc
+                    let heroMetaW = max(72 * sc, cardW - heroMetaX - 54 * sc)
+                    headerMetaView(
+                        titleSize: 15.0 * sc,
+                        artistSize: 13.0 * sc,
+                        titleInk: expTitleInk,
+                        artistInk: expArtistInk,
+                        usePlusLighter: true,
+                        usesDarkSurface: true,
+                        explicitAlpha: 1.0,
+                        scale: sc
+                    )
+                    .frame(width: heroMetaW, alignment: .leading)
+                    .opacity(Double(expHeroReveal))
+                    .blur(radius: expHeroBlur)
+                    .offset(x: heroMetaX, y: 262 * sc + expHeroShiftY)
+                    .allowsHitTesting(false)
+                    .id("meta-hero")
+
                     LiveWaveformView(
                         isPlaying: song.isPlaying,
                         isActive: isLiveActive,
-                        leadingColor: isMostlyExpanded ? Color.white.opacity(0.76) : song.artworkSecondaryColor,
-                        trailingColor: isMostlyExpanded ? Color.white.opacity(0.76) : song.artworkAccentColor,
-                        barCount: 7,
-                        barWidth: 2.3 * sc,
-                        barSpacing: 2.1 * sc,
-                        maxHeight: 22 * sc
+                        leadingColor: Color.white.opacity(0.76),
+                        trailingColor: Color.white.opacity(0.76),
+                        barCount: 6,
+                        barWidth: 2.6 * sc,
+                        barSpacing: 2.2 * sc,
+                        maxHeight: 20 * sc
                     )
-                    .frame(width: 30 * sc, height: 24 * sc)
-                    .blendMode(isMostlyExpanded ? .plusLighter : .normal)
-                    .blur(radius: showMiniPause ? 3.5 : 0)
-                    .opacity(showMiniPause ? 0.42 : 1.0)
-
-                    if showMiniPause {
-                        let miniHighlightBase: Color = colorScheme == .dark ? .white : .black
-                        ZStack {
-                            Circle()
-                                .fill(miniHighlightBase.opacity(isMiniPausePressed ? 0.16 : 0.0))
-                                .frame(width: waveBox, height: waveBox)
-                                .scaleEffect(isMiniPausePressed ? 1.0 : 0.78)
-
-                            Image(systemName: song.isPlaying ? "pause.fill" : "play.fill")
-                                .font(.system(size: 16.5 * sc, weight: .bold))
-                                .foregroundStyle(miniHighlightBase)
-                                .contentTransition(.symbolEffect(.replace))
-                                .shadow(color: Color.black.opacity(0.45), radius: 4, y: 1)
-                        }
-                        .scaleEffect(isMiniPausePressed ? 0.86 : 1.0)
-                        .animation(.spring(response: 0.22, dampingFraction: 0.72), value: isMiniPausePressed)
-                        .transition(.opacity.combined(with: .scale(scale: 0.85)))
-                    }
+                    .frame(width: 28 * sc, height: 22 * sc)
+                    .blendMode(.plusLighter)
+                    .frame(width: waveBox, height: waveBox)
+                    .opacity(Double(expHeroReveal))
+                    .blur(radius: expHeroBlur)
+                    .offset(x: waveX, y: 263 * sc + expHeroShiftY)
+                    .allowsHitTesting(false)
+                    .id("wave-hero")
                 }
-                .frame(width: waveBox, height: waveBox)
-                .opacity(Double(headerReveal))
-                .blur(radius: headerBlur)
-                .overlay {
-                    if isMostlyMini && song.hasTrack && !isStashed {
-                        MiniPlayerClickCatcher(
-                            helpText: song.isPlaying ? "Pause" : "Play",
-                            isEnabled: true,
-                            onHoverChanged: { isMiniWaveformHovered = $0 },
-                            onPressChanged: { isMiniPausePressed = $0 },
-                            onClick: { droplet.controller.togglePlayPause() }
-                        )
-                    }
-                }
-                .animation(.easeOut(duration: 0.15), value: showMiniPause)
-                .offset(x: waveX, y: waveY + headerShiftY)
 
-                // Persistent Single Solid-Color Progress Bar (pure GPU alpha + micro-scale, synced to Droppy thin/thick timeline)
+                // STATIONARY HEADER SLOT 3: Expanded Lyrics / Up Next (rises from below while unblurring into place)
+                if expSubReveal > 0.005 {
+                    let subMetaX: CGFloat = 72 * sc
+                    let subMetaW = max(72 * sc, cardW - subMetaX - 54 * sc)
+                    headerMetaView(
+                        titleSize: 15.0 * sc,
+                        artistSize: 13.0 * sc,
+                        titleInk: expTitleInk,
+                        artistInk: expArtistInk,
+                        usePlusLighter: true,
+                        usesDarkSurface: true,
+                        explicitAlpha: 1.0,
+                        scale: sc
+                    )
+                    .frame(width: subMetaW, alignment: .leading)
+                    .opacity(Double(expSubReveal))
+                    .blur(radius: expSubBlur)
+                    .offset(x: subMetaX, y: 19 * sc + expSubShiftY)
+                    .allowsHitTesting(false)
+                    .id("meta-sub")
+
+                    LiveWaveformView(
+                        isPlaying: song.isPlaying,
+                        isActive: isLiveActive,
+                        leadingColor: Color.white.opacity(0.76),
+                        trailingColor: Color.white.opacity(0.76),
+                        barCount: 6,
+                        barWidth: 2.6 * sc,
+                        barSpacing: 2.2 * sc,
+                        maxHeight: 20 * sc
+                    )
+                    .frame(width: 28 * sc, height: 22 * sc)
+                    .blendMode(.plusLighter)
+                    .frame(width: waveBox, height: waveBox)
+                    .opacity(Double(expSubReveal))
+                    .blur(radius: expSubBlur)
+                    .offset(x: waveX, y: 20 * sc + expSubShiftY)
+                    .allowsHitTesting(false)
+                    .id("wave-sub")
+                }
+
+                // Persistent Single Solid-Color Progress Bar (ZERO competing offset animation!)
                 MiniPlayerProgressBar(
                     song: song,
                     isActive: isLiveActive && controlsAlpha > 0.2,
                     solidFillColor: isMostlyExpanded ? nil : song.artworkAccentColor,
                     usePlusLighter: isMostlyExpanded,
+                    usesDarkSurface: usesDarkSurface,
+                    useGreyOnLightBackdrop: useGreyProgressOnWhite,
                     isThinTrack: droplet.useThinProgressBar,
                     scale: sc,
                     onSeek: { droplet.controller.seek(to: $0) }
@@ -2241,11 +2378,11 @@ struct MiniPlayerRootView: View {
                 .scaleEffect(controlsScale)
                 .allowsHitTesting(controlsAlpha > 0.6 && !isStashed)
                 .offset(x: 16 * sc, y: progressY)
-                .animation(.easeOut(duration: 0.18), value: isMostlyExpanded)
 
                 // Persistent Single Bold 5-Button Transport Bar (pure GPU alpha + micro-scale)
                 transportBar(
                     usePlusLighter: isMostlyExpanded,
+                    usesDarkSurface: usesDarkSurface,
                     isLyricsActive: isMostlyExpanded ? (submode == .lyrics && s > 0.5) : (cL > 0.5),
                     isUpNextActive: isMostlyExpanded && (submode == .upNext && s > 0.5),
                     scale: sc
@@ -2272,6 +2409,40 @@ struct MiniPlayerRootView: View {
             if !hovering {
                 isMiniWaveformHovered = false
             }
+        }
+    }
+
+    @ViewBuilder
+    private func headerMetaView(
+        titleSize: CGFloat,
+        artistSize: CGFloat,
+        titleInk: Color,
+        artistInk: Color,
+        usePlusLighter: Bool,
+        usesDarkSurface: Bool,
+        explicitAlpha: Double,
+        scale sc: CGFloat
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 2 * sc) {
+            HStack(spacing: 5 * sc) {
+                Text(song.hasTrack ? song.title : "Nothing Playing")
+                    .font(.system(size: titleSize, weight: .semibold))
+                    .foregroundStyle(titleInk)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                if explicitAlpha > 0.02 && song.hasTrack && song.isExplicit {
+                    ExplicitBadgeView(usePlusLighter: usePlusLighter, usesDarkSurface: usesDarkSurface, scale: sc)
+                        .opacity(explicitAlpha)
+                }
+            }
+
+            Text(song.hasTrack ? (song.artist.isEmpty ? "Unknown Artist" : song.artist) : "Apple Music · Spotify · Kaset")
+                .font(.system(size: artistSize, weight: .medium))
+                .foregroundStyle(artistInk)
+                .blendMode(usePlusLighter ? .plusLighter : .normal)
+                .lineLimit(1)
+                .truncationMode(.tail)
         }
     }
 
@@ -2323,11 +2494,13 @@ struct MiniPlayerRootView: View {
     @ViewBuilder
     private func transportBar(
         usePlusLighter: Bool,
+        usesDarkSurface: Bool,
         isLyricsActive: Bool,
         isUpNextActive: Bool,
         scale sc: CGFloat
     ) -> some View {
-        let primaryInk: Color = usePlusLighter ? .white : (colorScheme == .dark ? .white : .black)
+        let onDark = usePlusLighter || usesDarkSurface || colorScheme == .dark
+        let primaryInk: Color = onDark ? .white : .black
 
         HStack(spacing: 0) {
             MiniPlayerSideSlotButton(
@@ -2340,6 +2513,7 @@ struct MiniPlayerRootView: View {
                 isUpNextActive: isUpNextActive,
                 isPopOutOpen: droplet.isPopOutOpen,
                 usePlusLighter: usePlusLighter,
+                usesDarkSurface: usesDarkSurface,
                 scale: sc
             ) { action in
                 controller?.performSideAction(action)
@@ -2355,6 +2529,7 @@ struct MiniPlayerRootView: View {
                 foreground: primaryInk,
                 usePlusLighter: false,
                 highlightUsesPlusLighter: usePlusLighter,
+                usesDarkSurface: usesDarkSurface,
                 isDisabled: !song.hasTrack,
                 helpText: "Previous"
             ) {
@@ -2371,6 +2546,7 @@ struct MiniPlayerRootView: View {
                 foreground: primaryInk,
                 usePlusLighter: false,
                 highlightUsesPlusLighter: usePlusLighter,
+                usesDarkSurface: usesDarkSurface,
                 isDisabled: !song.hasTrack,
                 helpText: song.isPlaying ? "Pause" : "Play"
             ) {
@@ -2387,6 +2563,7 @@ struct MiniPlayerRootView: View {
                 foreground: primaryInk,
                 usePlusLighter: false,
                 highlightUsesPlusLighter: usePlusLighter,
+                usesDarkSurface: usesDarkSurface,
                 isDisabled: !song.hasTrack,
                 helpText: "Next"
             ) {
@@ -2405,6 +2582,7 @@ struct MiniPlayerRootView: View {
                 isUpNextActive: isUpNextActive,
                 isPopOutOpen: droplet.isPopOutOpen,
                 usePlusLighter: usePlusLighter,
+                usesDarkSurface: usesDarkSurface,
                 scale: sc
             ) { action in
                 controller?.performSideAction(action)

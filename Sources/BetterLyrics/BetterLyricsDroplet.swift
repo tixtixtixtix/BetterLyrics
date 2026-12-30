@@ -65,7 +65,7 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
     public func activate(host: DropletHost) throws {
         self.host = host
         controller.song.lyricFontWeight = lyricFontWeight
-        useThinProgressBar = Self.readDroppyThinTimelinePreference()
+        syncDroppyHostPreferences()
 
         let popOut = PopOutLyricsWindowController(droplet: self)
         self.popOutController = popOut
@@ -85,11 +85,7 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                let thin = Self.readDroppyThinTimelinePreference()
-                if self.useThinProgressBar != thin {
-                    self.useThinProgressBar = thin
-                }
+                self?.syncDroppyHostPreferences()
             }
         }
 
@@ -180,6 +176,7 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
         miniPlayerController = nil
         controller.onDiscreteStateChange = nil
         controller.detach()
+        LiveAudioSpectrumTap.shared.forceStopAll()
         isShelfPinned = false
         isPopOutOpen = false
         isMiniPlayerOpen = false
@@ -291,6 +288,13 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
     }
 
     // MARK: - Preferences
+
+    private func syncDroppyHostPreferences() {
+        let thin = Self.readDroppyThinTimelinePreference()
+        if useThinProgressBar != thin {
+            useThinProgressBar = thin
+        }
+    }
 
     private static func readDroppyThinTimelinePreference() -> Bool {
         guard let raw = CFPreferencesCopyAppValue(droppyThinTimelinePrefKey, kCFPreferencesCurrentApplication) else {

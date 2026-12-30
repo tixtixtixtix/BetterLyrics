@@ -1569,6 +1569,7 @@ private struct PopOutCircleButton: View {
     let diameter: CGFloat
     let iconSize: CGFloat
     let isAccent: Bool
+    var usesDarkSurface: Bool = false
     let helpText: String
     let action: () -> Void
 
@@ -1576,11 +1577,15 @@ private struct PopOutCircleButton: View {
     @State private var isHovered = false
     @State private var isPressed = false
 
+    private var onDark: Bool {
+        usesDarkSurface || colorScheme == .dark
+    }
+
     private var fillColor: Color {
         if isAccent {
             return Color.accentColor.opacity(isPressed ? 0.44 : (isHovered ? 0.34 : 0.24))
         }
-        let base: Color = colorScheme == .dark ? .white : .black
+        let base: Color = onDark ? .white : .black
         return base.opacity(isPressed ? 0.24 : (isHovered ? 0.16 : 0.09))
     }
 
@@ -1588,7 +1593,7 @@ private struct PopOutCircleButton: View {
         if isAccent {
             return Color.accentColor
         }
-        let base: Color = colorScheme == .dark ? .white : .black
+        let base: Color = onDark ? .white : .black
         return base.opacity(isHovered ? 0.94 : 0.78)
     }
 

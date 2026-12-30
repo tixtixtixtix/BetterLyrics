@@ -726,6 +726,7 @@ public final class LyricsController {
     private var lastDriftSign = 0
     private var lastReportedElapsed = -1.0
     private var lastReportedPlaying = false
+    private var lastSampledAdvanceDate: Date?
     private var lastQuantizedSecond: Int?
     private var lastQuantizedPollDate: Date?
     private var lastQuantizedAdvanceDate: Date?
@@ -905,15 +906,16 @@ public final class LyricsController {
             desiredInterval = 3.0
         } else if song.hasTrack && song.isPlaying {
             if song.sourceApp?.sendsDistributedNotifications == false {
-                // Kaset does not push DistributedNotifications, so poll cleanly at 1.2s once locked.
-                desiredInterval = hasClockLock ? 1.2 : 0.5
+                // Kaset updates its internal `player.progress` every ~250ms and pushes no notifications;
+                // lock quickly at 0.35s on track start/seek, then track smoothly at 0.65s.
+                desiredInterval = hasClockLock ? 0.65 : 0.35
             } else {
                 // Apple Music & Spotify push instant DistributedNotifications on track/play/pause/seek,
                 // so a calm 3s drift heartbeat is plenty once the clock is locked.
                 desiredInterval = hasClockLock ? 3.0 : 0.8
             }
         } else {
-            desiredInterval = (song.sourceApp?.sendsDistributedNotifications == false) ? 2.0 : 3.5
+            desiredInterval = (song.sourceApp?.sendsDistributedNotifications == false) ? 1.5 : 3.5
         }
 
         if pollTimer == nil || abs(currentPollInterval - desiredInterval) > 0.05 {
@@ -1259,6 +1261,7 @@ public final class LyricsController {
             lastDriftSign = 0
             lastReportedElapsed = -1
             lastReportedPlaying = false
+            lastSampledAdvanceDate = nil
             lastQuantizedSecond = nil
             lastQuantizedPollDate = nil
             lastQuantizedAdvanceDate = nil
@@ -1331,16 +1334,22 @@ public final class LyricsController {
     /// introducing backward yanks or jitter across word/line boundaries.
     private func reconcileClock(snapshot snap: MediaSnapshot, isNew: Bool) {
         let now = Date.now
-        let rtt = snap.receivedAt.timeIntervalSince(snap.sentAt)
+        let rawRTT = snap.receivedAt.timeIntervalSince(snap.sentAt)
         guard snap.elapsed >= 0, snap.elapsed.isFinite else { return }
 
         if snap.source.reportsQuantizedSeconds {
-            reconcileQuantizedClock(snapshot: snap, isNew: isNew, rtt: max(0, min(0.4, rtt)), now: now)
+            reconcileQuantizedClock(snapshot: snap, isNew: isNew, rtt: max(0, min(0.4, rawRTT)), now: now)
             return
         }
 
-        // Sub-second sources (Apple Music, Spotify): exact RadianTweaks Player.swift reconciliation.
-        guard rtt >= 0, rtt < 0.4 else { return }
+        if !snap.source.sendsDistributedNotifications {
+            reconcileSampledClock(snapshot: snap, isNew: isNew, rtt: max(0, min(0.6, rawRTT)), now: now)
+            return
+        }
+
+        // Sub-second event-driven sources (Apple Music, Spotify): exact RadianTweaks Player.swift reconciliation.
+        guard rawRTT >= 0, rawRTT < 0.4 || isNew else { return }
+        let rtt = min(0.4, max(0, rawRTT))
         let liveTime = snap.elapsed + (snap.isPlaying ? (rtt * 0.5) * song.playbackRate : 0)
 
         if isNew {
@@ -1387,6 +1396,110 @@ public final class LyricsController {
                 }
             } else {
                 lastDriftSign = sign
+                driftStreak = 1
+            }
+        } else {
+            driftStreak = 0
+        }
+    }
+
+    /// Leading-edge phase-locked clock reconciliation for periodically sampled players (Kaset / KasetPlus).
+    /// Kaset samples `player.progress` every ~250 ms (and WebView `timeupdate` ~250–1000 ms), so reported
+    /// positions always trail true audio by `age ∈ [0, samplePeriod]` and pause at `0.0` while buffering:
+    /// - Never drops slow-RTT snapshots on track switch.
+    /// - Holds the local clock pinned while Kaset buffers at `0.0` or stalls mid-track.
+    /// - Advances immediately onto fresh leading-edge timestamps so lyrics never lag behind vocals.
+    /// - Ignores normal 0–380 ms sample-age jitter instead of yanking lyrics backward.
+    private func reconcileSampledClock(snapshot snap: MediaSnapshot, isNew: Bool, rtt: Double, now: Date) {
+        let prevElapsed = lastReportedElapsed
+        let playingChanged = snap.isPlaying != lastReportedPlaying
+        let elapsedChanged = abs(snap.elapsed - prevElapsed) > 0.001
+        lastReportedElapsed = snap.elapsed
+        lastReportedPlaying = snap.isPlaying
+
+        let halfRTT = snap.isPlaying ? (rtt * 0.5) * song.playbackRate : 0
+
+        if isNew {
+            // Stay unlocked (`0.35s` polling) until we observe an active moving timestamp edge.
+            hasClockLock = false
+            driftStreak = 0
+            lastDriftSign = 0
+            lastSampledAdvanceDate = now
+            // Compensate ~120ms average sample age once audio is actually past the initial 0.0 buffer.
+            let sampleLead: Double = (snap.isPlaying && snap.elapsed > 0.05) ? 0.12 : 0.0
+            song.move(to: snap.elapsed + halfRTT + sampleLead, notify: true)
+            return
+        }
+
+        if !snap.isPlaying {
+            hasClockLock = false
+            driftStreak = 0
+            lastSampledAdvanceDate = now
+            if playingChanged || abs(snap.elapsed - song.position(at: now)) > 0.15 {
+                song.move(to: snap.elapsed, notify: true)
+            }
+            return
+        }
+
+        // Playing, but Kaset reported the exact same timestamp as the previous poll:
+        if !elapsedChanged {
+            let stuckFor = lastSampledAdvanceDate.map { now.timeIntervalSince($0) } ?? 0
+            if snap.elapsed < 0.05 {
+                // Track is still buffering at 0.0 — hold lyrics at 0.0 instead of racing ahead!
+                hasClockLock = false
+                if song.position(at: now) > 0.05 {
+                    song.move(to: 0.0, notify: true)
+                }
+            } else if stuckFor > 1.0 {
+                // Mid-song buffer stall — hold at Kaset's position until audio resumes moving.
+                hasClockLock = false
+                if abs(song.position(at: now) - snap.elapsed) > 0.25 {
+                    song.move(to: snap.elapsed, notify: true)
+                }
+            }
+            return
+        }
+
+        lastSampledAdvanceDate = now
+        let rawLive = snap.elapsed + halfRTT
+        let predicted = song.position(at: now)
+        let diff = rawLive - predicted
+
+        // Large jump (user scrubbed inside Kaset or buffered track suddenly started moving): snap cleanly.
+        if abs(diff) > 0.75 || playingChanged {
+            hasClockLock = false
+            driftStreak = 0
+            song.move(to: rawLive + 0.10, notify: true)
+            return
+        }
+
+        if !hasClockLock {
+            // First moving sample(s) after track start/seek: lock tightly onto the leading edge!
+            hasClockLock = true
+            driftStreak = 0
+            let target = rawLive + 0.10
+            if abs(target - predicted) > 0.04 {
+                song.move(to: target, notify: abs(target - predicted) > 0.30)
+            }
+            return
+        }
+
+        // Because Kaset's sampled position is always <= true audio time (by 0..250ms sample age):
+        // - If `rawLive > predicted`, our local clock is genuinely behind true audio -> advance immediately!
+        // - If `rawLive < predicted` within 0.38s, that is normal sample-age jitter -> DO NOT pull backward!
+        if diff > 0.04 {
+            driftStreak = 0
+            let advance = diff > 0.30 ? (diff + 0.08) : (diff * 0.75)
+            song.move(to: predicted + advance, notify: diff > 0.35)
+        } else if diff < -0.38 {
+            if lastDriftSign == -1 {
+                driftStreak += 1
+                if driftStreak >= 2 {
+                    driftStreak = 0
+                    song.move(to: rawLive + 0.12, notify: true)
+                }
+            } else {
+                lastDriftSign = -1
                 driftStreak = 1
             }
         } else {
@@ -1499,6 +1612,7 @@ public final class LyricsController {
             self.lastArtworkURLString = nil
             self.lastReportedElapsed = -1
             self.lastReportedPlaying = false
+            self.lastSampledAdvanceDate = nil
             self.lastQuantizedSecond = nil
             self.lastQuantizedPollDate = nil
             self.lastQuantizedAdvanceDate = nil
@@ -1519,6 +1633,8 @@ public final class LyricsController {
             self.song.artworkImage = nil
             self.song.artworkBlurredImage = nil
             self.song.artworkVideoURL = nil
+            self.song.isLightProgressBackdrop = false
+            self.song.isAccentVeryLight = false
             self.song.artworkAccentColor = LyricsPlaybackModel.defaultAccentColor
             self.song.artworkSecondaryColor = LyricsPlaybackModel.defaultSecondaryAccentColor
             self.song.upNextQueue = []
@@ -1625,6 +1741,8 @@ public final class LyricsController {
                 await MainActor.run {
                     guard let self, !Task.isCancelled, self.lastArtworkTrackKey == trackKey else { return }
                     self.song.artworkBlurredImage = earlyResolved.blurredImage
+                    self.song.isLightProgressBackdrop = earlyResolved.isLightBottomBackdrop
+                    self.song.isAccentVeryLight = earlyResolved.isAccentVeryLight
                     self.song.artworkAccentColor = earlyResolved.primaryColor
                     self.song.artworkSecondaryColor = earlyResolved.secondaryColor
                     self.song.artworkImage = earlyResolved.image
@@ -1650,12 +1768,16 @@ public final class LyricsController {
                 if let resolved {
                     if self.song.artworkImage !== resolved.image {
                         self.song.artworkBlurredImage = resolved.blurredImage
+                        self.song.isLightProgressBackdrop = resolved.isLightBottomBackdrop
+                        self.song.isAccentVeryLight = resolved.isAccentVeryLight
                         self.song.artworkAccentColor = resolved.primaryColor
                         self.song.artworkSecondaryColor = resolved.secondaryColor
                         self.song.artworkImage = resolved.image
                     }
                 } else {
                     self.song.artworkBlurredImage = nil
+                    self.song.isLightProgressBackdrop = false
+                    self.song.isAccentVeryLight = false
                     self.song.artworkAccentColor = LyricsPlaybackModel.defaultAccentColor
                     self.song.artworkSecondaryColor = LyricsPlaybackModel.defaultSecondaryAccentColor
                     self.song.artworkImage = nil
