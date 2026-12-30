@@ -3,6 +3,8 @@
 > [!NOTE]
 > **AI Disclosure:** This project is built with AI assistance. Code and documentation are developed using AI tools under human direction and testing.
 
+![Better Lyrics for Droppy](Assets/bento.png)
+
 Expanded multi-line word-synced lyrics for Droppy's shelf and a resizable floating Picture-in-Picture pop-out window.
 
 A Droplet for [Droppy](https://getdroppy.app), built with [DroppyKit](https://getdroppy.app/docs/droppykit).
