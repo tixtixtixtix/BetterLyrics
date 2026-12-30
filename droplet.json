@@ -1,0 +1,54 @@
+{
+  "id": "better-lyrics",
+  "name": "Better Lyrics",
+  "version": "1.0.0",
+  "summary": "Expanded word-synced lyrics on your shelf and pop-out window",
+  "description": "Better Lyrics brings an expanded multi-line word-synced lyrics stage to Droppy's shelf and a resizable pop-out window.\n\nPowered by Better Lyrics (Unison and public API) with LRCLib fallback, it renders smooth word-by-word phrase sweeps, bracket-stripped background vocals, left-and-right multi-singer duet alignment, true overlapping-line unblur, manual trackpad browsing with automatic return, and tap-to-seek for Apple Music, Spotify, and Kaset.",
+  "category": "Media",
+  "kit": {
+    "abi": 1,
+    "minAPI": "1.36.0"
+  },
+  "minAppVersion": "17.0.0",
+  "capabilities": [
+    "network-client",
+    "apple-events",
+    "shelf-read",
+    "shelf-write",
+    "global-shortcuts"
+  ],
+  "capabilityReasons": {
+    "network-client": "Fetches synced and plain lyrics from Better Lyrics and LRCLib.",
+    "apple-events": "Reads live playback position and supports tap-to-seek in Apple Music, Spotify, and Kaset.",
+    "shelf-read": "Pauses playback polling and lyric animations while the shelf is closed.",
+    "shelf-write": "Optionally holds the shelf open while you watch synced lyrics.",
+    "global-shortcuts": "Lets you toggle the pop-out lyrics window from anywhere."
+  },
+  "surfaces": [
+    "shelf-widget",
+    "settings-pane"
+  ],
+  "icon": "BetterLyrics.icon",
+  "creator": {
+    "name": "Tixul",
+    "kind": "community",
+    "url": "https://github.com/tixtixtixtix",
+    "avatar": "Creator.png",
+    "gitlab": "d4niugly"
+  },
+  "source": {
+    "repository": "https://gitlab.com/droppyformac1/droplets/-/tree/main/droplets/better-lyrics",
+    "license": "MIT"
+  },
+  "screenshots": [],
+  "keywords": [
+    "lyrics",
+    "synced lyrics",
+    "word sync",
+    "music",
+    "karaoke",
+    "ttml",
+    "lrc",
+    "better lyrics"
+  ]
+}

@@ -1,0 +1,951 @@
+import AppKit
+import Carbon
+import Combine
+import DroppyKit
+import Foundation
+import SwiftUI
+
+/// Reads playback state and sends seek commands to running music apps using public Apple Events
+/// (`NSAppleEventDescriptor.sendEvent`) on a dedicated serial queue so Droppy's main actor is never blocked.
+enum AppleEventsMediaBridge {
+    struct CachedTrackMetadata: Sendable {
+        let source: MediaSourceApp
+        let title: String
+        let artist: String
+        let album: String
+        let duration: Double
+    }
+
+    enum QueryOutcome: Sendable {
+        case snapshot(MediaSnapshot)
+        case idle
+        case permissionDenied
+        case unavailable
+    }
+
+    private struct KasetInfoPayload: Decodable {
+        struct Track: Decodable {
+            let name: String?
+            let artist: String?
+            let album: String?
+            let duration: Double?
+            let videoId: String?
+        }
+        let currentTrack: Track?
+        let duration: Double?
+        let isPlaying: Bool?
+        let isPaused: Bool?
+        let position: Double?
+    }
+
+    private static let queue = DispatchQueue(label: "better-lyrics.media-apple-events", qos: .userInitiated)
+    private static let aeTimeout: TimeInterval = 0.75
+
+    // Apple Event four-character codes shared by Apple Music and Spotify scripting dictionaries.
+    private static let propPlayerState: OSType = fourCC("pPlS")
+    private static let propPlayerPosition: OSType = fourCC("pPos")
+    private static let propCurrentTrack: OSType = fourCC("pTrk")
+    private static let propName: OSType = fourCC("pnam")
+    private static let propArtist: OSType = fourCC("pArt")
+    private static let propAlbum: OSType = fourCC("pAlb")
+    private static let propDuration: OSType = fourCC("pDur")
+    private static let statePlaying: OSType = fourCC("kPSP")
+    private static let statePaused: OSType = fourCC("kPSp")
+    private static let kasetEventClass: OSType = fourCC("Kast")
+    private static let kasetInfoEventID: OSType = fourCC("info")
+
+    private static func fourCC(_ s: String) -> OSType {
+        var result: OSType = 0
+        for byte in s.utf8 {
+            result = (result << 8) | OSType(byte)
+        }
+        return result
+    }
+
+    /// Queries all enabled, currently running sources off the main actor.
+    /// Reuses cached artist/album/duration when the track title hasn't changed, cutting Apple Event IPC in half.
+    static func pollRunningSources(
+        enabledSources: [MediaSourceApp],
+        runningBundleIDs: Set<String>,
+        cachedTrack: CachedTrackMetadata? = nil
+    ) async -> [MediaSourceApp: QueryOutcome] {
+        let targets = enabledSources.filter { runningBundleIDs.contains($0.bundleIdentifier) }
+        guard !targets.isEmpty else { return [:] }
+        return await withCheckedContinuation { continuation in
+            queue.async {
+                var results: [MediaSourceApp: QueryOutcome] = [:]
+                for source in targets {
+                    let cachedForSource = (cachedTrack?.source == source) ? cachedTrack : nil
+                    results[source] = querySync(source, cached: cachedForSource)
+                }
+                continuation.resume(returning: results)
+            }
+        }
+    }
+
+    /// Sends a seek command (`set player position to seconds`) to a supported player off the main actor.
+    /// Returns `nil` on success, or an OSStatus error code when the player rejects or fails the Apple Event.
+    static func seek(source: MediaSourceApp, to seconds: Double) async -> Int32? {
+        guard source.supportsSeek, seconds.isFinite else { return -1 }
+        let clamped = max(0, seconds)
+        return await withCheckedContinuation { continuation in
+            queue.async {
+                let target = NSAppleEventDescriptor(bundleIdentifier: source.bundleIdentifier)
+                let specifier = propertySpecifier(code: propPlayerPosition, container: .null())
+                let event = NSAppleEventDescriptor.appleEvent(
+                    withEventClass: AEEventClass(kAECoreSuite),
+                    eventID: AEEventID(kAESetData),
+                    targetDescriptor: target,
+                    returnID: AEReturnID(kAutoGenerateReturnID),
+                    transactionID: AETransactionID(kAnyTransactionID)
+                )
+                event.setParam(specifier, forKeyword: AEKeyword(keyDirectObject))
+                event.setParam(NSAppleEventDescriptor(double: clamped), forKeyword: AEKeyword(keyAEData))
+                do {
+                    let reply = try event.sendEvent(options: [.waitForReply, .neverInteract], timeout: aeTimeout)
+                    if let errDesc = reply.forKeyword(AEKeyword(keyErrorNumber)), errDesc.int32Value != 0 {
+                        continuation.resume(returning: errDesc.int32Value)
+                    } else {
+                        continuation.resume(returning: nil)
+                    }
+                } catch let error as NSError {
+                    continuation.resume(returning: Int32(error.code))
+                }
+            }
+        }
+    }
+
+    // MARK: - Per-app AE queries (always called on `queue`)
+
+    private static func querySync(_ source: MediaSourceApp, cached: CachedTrackMetadata?) -> QueryOutcome {
+        switch source {
+        case .kaset:
+            return queryKaset()
+        case .music:
+            return queryStandardPlayer(source: .music, durationInMilliseconds: false, cached: cached)
+        case .spotify:
+            return queryStandardPlayer(source: .spotify, durationInMilliseconds: true, cached: cached)
+        }
+    }
+
+    private static func queryKaset() -> QueryOutcome {
+        let sentAt = Date.now
+        let target = NSAppleEventDescriptor(bundleIdentifier: MediaSourceApp.kaset.bundleIdentifier)
+        let event = NSAppleEventDescriptor.appleEvent(
+            withEventClass: kasetEventClass,
+            eventID: kasetInfoEventID,
+            targetDescriptor: target,
+            returnID: AEReturnID(kAutoGenerateReturnID),
+            transactionID: AETransactionID(kAnyTransactionID)
+        )
+        do {
+            let reply = try event.sendEvent(options: [.waitForReply, .neverInteract], timeout: aeTimeout)
+            let receivedAt = Date.now
+            if let errDesc = reply.forKeyword(AEKeyword(keyErrorNumber)), errDesc.int32Value != 0 {
+                return classifyAEError(NSError(domain: NSOSStatusErrorDomain, code: Int(errDesc.int32Value)))
+            }
+            guard let jsonString = reply.forKeyword(AEKeyword(keyDirectObject))?.stringValue ?? reply.stringValue,
+                  let data = jsonString.data(using: .utf8),
+                  let payload = try? JSONDecoder().decode(KasetInfoPayload.self, from: data) else {
+                return .idle
+            }
+            let title = payload.currentTrack?.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !title.isEmpty else { return .idle }
+            let artist = payload.currentTrack?.artist?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let album = payload.currentTrack?.album?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let rawDuration = payload.currentTrack?.duration ?? payload.duration ?? 0
+            let duration = (rawDuration.isFinite && rawDuration > 0 && rawDuration < 360_000) ? rawDuration : 0
+            let elapsed = max(0, payload.position ?? 0)
+            let isPlaying = (payload.isPlaying ?? false) && !(payload.isPaused ?? false)
+            let rawVideoID = payload.currentTrack?.videoId?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let videoID = (rawVideoID?.count == 11) ? rawVideoID : nil
+            return .snapshot(MediaSnapshot(
+                source: .kaset,
+                title: title,
+                artist: artist,
+                album: album,
+                duration: duration,
+                elapsed: elapsed,
+                isPlaying: isPlaying,
+                playbackRate: isPlaying ? 1.0 : 0.0,
+                videoID: videoID,
+                canSeek: false,
+                sentAt: sentAt,
+                receivedAt: receivedAt
+            ))
+        } catch let error as NSError {
+            return classifyAEError(error)
+        }
+    }
+
+    private static func queryStandardPlayer(
+        source: MediaSourceApp,
+        durationInMilliseconds: Bool,
+        cached: CachedTrackMetadata?
+    ) -> QueryOutcome {
+        let target = NSAppleEventDescriptor(bundleIdentifier: source.bundleIdentifier)
+
+        let stateReply: NSAppleEventDescriptor
+        do {
+            stateReply = try getProperty(propPlayerState, of: .null(), target: target)
+        } catch let error as NSError {
+            return classifyAEError(error)
+        }
+
+        let stateCode = stateReply.enumCodeValue
+        guard stateCode == statePlaying || stateCode == statePaused else {
+            return .idle
+        }
+        let isPlaying = (stateCode == statePlaying)
+
+        let trackSpec = propertySpecifier(code: propCurrentTrack, container: .null())
+        do {
+            let nameDesc = try getProperty(propName, of: trackSpec, target: target)
+            let title = nameDesc.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !title.isEmpty else { return .idle }
+
+            let artist: String
+            let album: String
+            let duration: Double
+            if let cached, cached.title == title, !cached.artist.isEmpty {
+                // Track title unchanged — reuse cached artist/album/duration (saves 3 Apple Event IPCs).
+                artist = cached.artist
+                album = cached.album
+                duration = cached.duration
+            } else {
+                artist = (try? getProperty(propArtist, of: trackSpec, target: target).stringValue)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                album = (try? getProperty(propAlbum, of: trackSpec, target: target).stringValue)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+                var parsedDuration = 0.0
+                if let durDesc = try? getProperty(propDuration, of: trackSpec, target: target) {
+                    let raw = extractDouble(from: durDesc) ?? 0
+                    if durationInMilliseconds {
+                        // Spotify's scripting dictionary reports duration in milliseconds.
+                        parsedDuration = raw > 1000 ? raw / 1000.0 : raw
+                    } else {
+                        parsedDuration = raw
+                    }
+                }
+                duration = (parsedDuration.isFinite && parsedDuration > 0 && parsedDuration < 360_000) ? parsedDuration : 0
+            }
+
+            let sentAt = Date.now
+            let posDesc = try getProperty(propPlayerPosition, of: .null(), target: target)
+            let receivedAt = Date.now
+            let elapsed = max(0, extractDouble(from: posDesc) ?? 0)
+
+            return .snapshot(MediaSnapshot(
+                source: source,
+                title: title,
+                artist: artist,
+                album: album,
+                duration: duration,
+                elapsed: elapsed,
+                isPlaying: isPlaying,
+                playbackRate: isPlaying ? 1.0 : 0.0,
+                videoID: nil,
+                canSeek: true,
+                sentAt: sentAt,
+                receivedAt: receivedAt
+            ))
+        } catch let error as NSError {
+            return classifyAEError(error)
+        }
+    }
+
+    private static func propertySpecifier(code: OSType, container: NSAppleEventDescriptor) -> NSAppleEventDescriptor {
+        let record = NSAppleEventDescriptor.record()
+        record.setDescriptor(NSAppleEventDescriptor(typeCode: OSType(typeProperty)), forKeyword: AEKeyword(keyAEDesiredClass))
+        record.setDescriptor(container, forKeyword: AEKeyword(keyAEContainer))
+        record.setDescriptor(NSAppleEventDescriptor(enumCode: OSType(formPropertyID)), forKeyword: AEKeyword(keyAEKeyForm))
+        record.setDescriptor(NSAppleEventDescriptor(typeCode: code), forKeyword: AEKeyword(keyAEKeyData))
+        return record.coerce(toDescriptorType: DescType(typeObjectSpecifier)) ?? record
+    }
+
+    private static func getProperty(
+        _ code: OSType,
+        of container: NSAppleEventDescriptor,
+        target: NSAppleEventDescriptor
+    ) throws -> NSAppleEventDescriptor {
+        let event = NSAppleEventDescriptor.appleEvent(
+            withEventClass: AEEventClass(kAECoreSuite),
+            eventID: AEEventID(kAEGetData),
+            targetDescriptor: target,
+            returnID: AEReturnID(kAutoGenerateReturnID),
+            transactionID: AETransactionID(kAnyTransactionID)
+        )
+        event.setParam(propertySpecifier(code: code, container: container), forKeyword: AEKeyword(keyDirectObject))
+        let reply = try event.sendEvent(options: [.waitForReply, .neverInteract], timeout: aeTimeout)
+        if let errDesc = reply.forKeyword(AEKeyword(keyErrorNumber)), errDesc.int32Value != 0 {
+            throw NSError(domain: NSOSStatusErrorDomain, code: Int(errDesc.int32Value))
+        }
+        return reply.forKeyword(AEKeyword(keyDirectObject)) ?? reply
+    }
+
+    private static func extractDouble(from desc: NSAppleEventDescriptor) -> Double? {
+        if desc.descriptorType == DescType(typeIEEE64BitFloatingPoint) {
+            return desc.doubleValue
+        }
+        if let coerced = desc.coerce(toDescriptorType: DescType(typeIEEE64BitFloatingPoint)) {
+            return coerced.doubleValue
+        }
+        if let str = desc.stringValue, let val = Double(str) {
+            return val
+        }
+        return Double(desc.int32Value)
+    }
+
+    private static func classifyAEError(_ error: NSError) -> QueryOutcome {
+        // -1743 = errAEEventNotPermitted (Automation permission denied by user)
+        if error.code == -1743 {
+            return .permissionDenied
+        }
+        return .unavailable
+    }
+}
+
+/// Coordinates media observation, clock locking/reconciliation, lyrics fetching, and idle pausing
+/// across the shelf widget and pop-out window.
+@MainActor
+public final class LyricsController {
+    public let song = LyricsPlaybackModel()
+
+    private weak var hostOwner: BetterLyricsDroplet?
+    private var host: DropletHost?
+    private var isActive = false
+
+    /// Active visible viewport tokens (shelf widget while shelf is open, pop-out window while shown).
+    /// Polling and shelf-hold run strictly while non-empty; 0% idle CPU/GPU when empty.
+    private var visibleTokens: Set<UUID> = []
+    private var isShelfWidgetMounted = false
+    private var shelfObserver: AnyCancellable?
+    private var distributedObservers: [NSObjectProtocol] = []
+
+    private var pollTimer: Timer?
+    private var currentPollInterval: TimeInterval = 0
+    private var pollTask: Task<Void, Never>?
+    private var lyricsTask: Task<Void, Never>?
+    private var loseSongWorkItem: DispatchWorkItem?
+    private var recheckWorkItem: DispatchWorkItem?
+
+    // Clock reconciliation & stale-timestamp guard state (mirroring RadianTweaks Player.swift)
+    private var asked: Date?
+    private var clockGeneration = 0
+    private var hasClockLock = false
+    private var driftStreak = 0
+    private var lastDriftSign = 0
+    private var lastReportedElapsed = -1.0
+    private var lastReportedPlaying = false
+    private var lastQuantizedSecond: Int?
+    private var lastQuantizedPollDate: Date?
+    private var lastQuantizedAdvanceDate: Date?
+    private var lastLyricsKey = ""
+    private var deniedBackoffUntil: [MediaSourceApp: Date] = [:]
+
+    /// Becomes `true` after the first live media poll finishes so preview/harness mounts stay expanded
+    /// while live shelf mounts collapse cleanly when nothing is playing or lyrics are unavailable.
+    public private(set) var hasCompletedInitialPoll = false
+
+    /// Optional callback invoked when discrete player or lyrics status changes.
+    var onDiscreteStateChange: (() -> Void)?
+
+    public init() {}
+
+    func attach(host: DropletHost, owner: BetterLyricsDroplet) {
+        self.host = host
+        self.hostOwner = owner
+        self.isActive = true
+
+        shelfObserver = host.shelf.didChange.sink { [weak self] in
+            self?.handleShelfStateChanged()
+        }
+
+        let dnc = DistributedNotificationCenter.default()
+        let musicObs = dnc.addObserver(
+            forName: NSNotification.Name("com.apple.Music.playerInfo"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleExternalMediaNotification(source: .music)
+            }
+        }
+        let spotifyObs = dnc.addObserver(
+            forName: NSNotification.Name("com.spotify.client.PlaybackStateChanged"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleExternalMediaNotification(source: .spotify)
+            }
+        }
+        distributedObservers = [musicObs, spotifyObs]
+        updatePollingAndShelfHold()
+    }
+
+    func detach() {
+        isActive = false
+        shelfObserver?.cancel()
+        shelfObserver = nil
+        let dnc = DistributedNotificationCenter.default()
+        for obs in distributedObservers {
+            dnc.removeObserver(obs)
+        }
+        distributedObservers.removeAll()
+
+        pollTimer?.invalidate()
+        pollTimer = nil
+        currentPollInterval = 0
+        pollTask?.cancel()
+        pollTask = nil
+        lyricsTask?.cancel()
+        lyricsTask = nil
+        loseSongWorkItem?.cancel()
+        loseSongWorkItem = nil
+        recheckWorkItem?.cancel()
+        recheckWorkItem = nil
+        visibleTokens.removeAll()
+        isShelfWidgetMounted = false
+        deniedBackoffUntil.removeAll()
+        hasCompletedInitialPoll = false
+        _ = host?.shelf.setHoldsOpen(false)
+        host = nil
+        hostOwner = nil
+    }
+
+    // MARK: - Visibility & Shelf Hold
+
+    var hasVisibleSurface: Bool { !visibleTokens.isEmpty }
+
+    func registerVisibleSurface(_ token: UUID, isShelfWidget: Bool) {
+        let wasEmpty = visibleTokens.isEmpty
+        visibleTokens.insert(token)
+        if isShelfWidget { isShelfWidgetMounted = true }
+        if wasEmpty {
+            hasClockLock = false
+            lastQuantizedSecond = nil
+            lastQuantizedPollDate = nil
+            refreshNow()
+        }
+        updatePollingAndShelfHold()
+    }
+
+    func unregisterVisibleSurface(_ token: UUID, isShelfWidget: Bool) {
+        visibleTokens.remove(token)
+        if isShelfWidget { isShelfWidgetMounted = false }
+        updatePollingAndShelfHold()
+    }
+
+    func handleShelfStateChanged() {
+        updatePollingAndShelfHold()
+        if hasVisibleSurface && host?.shelf.isExpanded == true {
+            hasClockLock = false
+            refreshNow()
+        }
+    }
+
+    func preferencesDidChange() {
+        deniedBackoffUntil.removeAll()
+        updatePollingAndShelfHold()
+        if hasVisibleSurface {
+            refreshNow()
+        }
+    }
+
+    func updatePollingAndShelfHold() {
+        guard isActive else { return }
+
+        // Hold the shelf open only when the user enabled the preference (or pinned manually),
+        // our shelf widget is currently mounted, and a track is actively playing.
+        let shouldHoldShelf = isShelfWidgetMounted
+            && (hostOwner?.shouldHoldShelfOpen(isPlaying: song.isPlaying) ?? false)
+        if host?.shelf.holdsOpen != shouldHoldShelf {
+            _ = host?.shelf.setHoldsOpen(shouldHoldShelf)
+        }
+
+        guard hasVisibleSurface else {
+            pollTimer?.invalidate()
+            pollTimer = nil
+            currentPollInterval = 0
+            pollTask?.cancel()
+            pollTask = nil
+            return
+        }
+
+        let desiredInterval: TimeInterval
+        if song.hasTrack && song.isPlaying {
+            if song.sourceApp?.reportsQuantizedSeconds == true {
+                desiredInterval = hasClockLock ? 1.0 : 0.4
+            } else {
+                // Apple Music & Spotify push instant DistributedNotifications on track/play/pause/seek,
+                // so a calm 3s drift heartbeat is plenty once the clock is locked.
+                desiredInterval = hasClockLock ? 3.0 : 0.8
+            }
+        } else {
+            desiredInterval = (song.sourceApp?.reportsQuantizedSeconds == true) ? 2.5 : 3.5
+        }
+
+        if pollTimer == nil || abs(currentPollInterval - desiredInterval) > 0.05 {
+            pollTimer?.invalidate()
+            currentPollInterval = desiredInterval
+            let timer = Timer.scheduledTimer(withTimeInterval: desiredInterval, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.refreshNow()
+                }
+            }
+            timer.tolerance = desiredInterval * 0.2
+            RunLoop.main.add(timer, forMode: .common)
+            pollTimer = timer
+        }
+    }
+
+    // MARK: - User Actions
+
+    public func seek(to position: Double) {
+        guard song.hasTrack, song.canSeek, let source = song.sourceApp, source.supportsSeek else { return }
+        let clamped = song.length > 0 ? min(max(0, position), song.length) : max(0, position)
+        clockGeneration &+= 1
+        hasClockLock = false
+        driftStreak = 0
+        lastQuantizedSecond = nil
+        song.move(to: clamped, notify: true)
+        asked = .now
+
+        Task { [weak self] in
+            if let errCode = await AppleEventsMediaBridge.seek(source: source, to: clamped) {
+                await MainActor.run {
+                    self?.host?.log.notice("Seek failed for \(source.displayName) (OSStatus \(errCode))")
+                }
+            }
+        }
+        scheduleRecheck()
+    }
+
+    public func retryLyrics() {
+        guard song.hasTrack, !song.title.isEmpty else { return }
+        LyricsClient.clearCache(title: song.title, artist: song.artist, videoID: song.videoID)
+        syncLyricsForCurrentSong(force: true, bypassCache: true)
+    }
+
+    public func refreshNow() {
+        guard isActive else { return }
+        guard pollTask == nil else { return }
+
+        let now = Date.now
+        let enabled = enabledSources().filter { source in
+            if let until = deniedBackoffUntil[source], until > now { return false }
+            return true
+        }
+        // Check only the enabled player bundle IDs rather than enumerating every running macOS process.
+        var runningBundleIDs: Set<String> = []
+        for source in enabled {
+            let apps = NSRunningApplication.runningApplications(withBundleIdentifier: source.bundleIdentifier)
+            if apps.contains(where: { !$0.isTerminated }) {
+                runningBundleIDs.insert(source.bundleIdentifier)
+            }
+        }
+        let cachedTrack: AppleEventsMediaBridge.CachedTrackMetadata? = (song.hasTrack && !song.title.isEmpty)
+            ? song.sourceApp.map {
+                AppleEventsMediaBridge.CachedTrackMetadata(
+                    source: $0,
+                    title: song.title,
+                    artist: song.artist,
+                    album: song.album,
+                    duration: song.length
+                )
+            }
+            : nil
+        let gen = clockGeneration
+
+        pollTask = Task { [weak self] in
+            let results = await AppleEventsMediaBridge.pollRunningSources(
+                enabledSources: enabled,
+                runningBundleIDs: runningBundleIDs,
+                cachedTrack: cachedTrack
+            )
+            await MainActor.run {
+                guard let self else { return }
+                self.pollTask = nil
+                guard self.isActive, gen == self.clockGeneration else { return }
+                self.applyPollResults(results)
+            }
+        }
+    }
+
+    // MARK: - Notification & Poll Reconciliation
+
+    private func handleExternalMediaNotification(source: MediaSourceApp) {
+        guard isActive, enabledSources().contains(source) else { return }
+        guard hasVisibleSurface else {
+            // While hidden, only clear stale lock so reopening snaps immediately.
+            hasClockLock = false
+            return
+        }
+        hasClockLock = false
+        refreshNow()
+    }
+
+    private func enabledSources() -> [MediaSourceApp] {
+        MediaSourceApp.allCases.filter { source in
+            hostOwner?.isSourceEnabled(source) ?? true
+        }
+    }
+
+    private func applyPollResults(_ results: [MediaSourceApp: AppleEventsMediaBridge.QueryOutcome]) {
+        let firstPoll = !hasCompletedInitialPoll
+        hasCompletedInitialPoll = true
+        var snapshots: [MediaSnapshot] = []
+        var denied = song.permissionDeniedSources
+
+        for (source, outcome) in results {
+            switch outcome {
+            case .snapshot(let snap):
+                snapshots.append(snap)
+                denied.remove(source)
+                deniedBackoffUntil.removeValue(forKey: source)
+            case .idle:
+                denied.remove(source)
+                deniedBackoffUntil.removeValue(forKey: source)
+            case .permissionDenied:
+                denied.insert(source)
+                deniedBackoffUntil[source] = Date.now.addingTimeInterval(15)
+            case .unavailable:
+                break
+            }
+        }
+
+        if song.permissionDeniedSources != denied {
+            song.permissionDeniedSources = denied
+            onDiscreteStateChange?()
+        }
+
+        guard let chosen = selectBestSnapshot(from: snapshots) else {
+            loseSong()
+            if firstPoll {
+                onDiscreteStateChange?()
+            }
+            return
+        }
+
+        applySnapshot(chosen)
+        if firstPoll {
+            onDiscreteStateChange?()
+        }
+    }
+
+    private func selectBestSnapshot(from snapshots: [MediaSnapshot]) -> MediaSnapshot? {
+        guard !snapshots.isEmpty else { return nil }
+        let playing = snapshots.filter(\.isPlaying)
+        if !playing.isEmpty {
+            if let current = song.sourceApp, let keep = playing.first(where: { $0.source == current }) {
+                return keep
+            }
+            return playing.first
+        }
+        if let current = song.sourceApp, let keep = snapshots.first(where: { $0.source == current }) {
+            return keep
+        }
+        return snapshots.first
+    }
+
+    private func applySnapshot(_ snap: MediaSnapshot) {
+        loseSongWorkItem?.cancel()
+        loseSongWorkItem = nil
+
+        let isNew = !song.hasTrack
+            || snap.title != song.title
+            || snap.artist != song.artist
+            || snap.source != song.sourceApp
+            || snap.videoID != song.videoID
+
+        let prevPlaying = song.isPlaying
+        let prevSource = song.sourceApp
+        let prevHasTrack = song.hasTrack
+
+        if !song.hasTrack { song.hasTrack = true }
+        if song.title != snap.title { song.title = snap.title }
+        if song.artist != snap.artist { song.artist = snap.artist }
+        if song.album != snap.album { song.album = snap.album }
+        if song.videoID != snap.videoID { song.videoID = snap.videoID }
+        if song.sourceApp != snap.source { song.sourceApp = snap.source }
+        if song.length != snap.duration { song.length = snap.duration }
+        if song.canSeek != snap.canSeek { song.canSeek = snap.canSeek }
+
+        // Keep optimistic user seek visible for 0.6s until the player reflects the seek.
+        if let asked, asked.timeIntervalSinceNow > -0.6, !isNew {
+            scheduleRecheck()
+            return
+        }
+        asked = nil
+
+        if isNew {
+            clockGeneration &+= 1
+            hasClockLock = false
+            driftStreak = 0
+            lastDriftSign = 0
+            lastReportedElapsed = -1
+            lastReportedPlaying = false
+            lastQuantizedSecond = nil
+            lastQuantizedPollDate = nil
+            lastQuantizedAdvanceDate = nil
+        }
+
+        if song.isPlaying != snap.isPlaying { song.isPlaying = snap.isPlaying }
+        let effectiveRate = (snap.playbackRate > 0 && snap.playbackRate <= 4) ? snap.playbackRate : 1.0
+        if song.playbackRate != effectiveRate { song.playbackRate = effectiveRate }
+
+        reconcileClock(snapshot: snap, isNew: isNew)
+
+        if isNew {
+            syncLyricsForCurrentSong()
+        }
+
+        if isNew || prevPlaying != song.isPlaying || prevSource != song.sourceApp || prevHasTrack != song.hasTrack {
+            onDiscreteStateChange?()
+        }
+        updatePollingAndShelfHold()
+    }
+
+    /// Reconciles the local high-precision playback clock against fresh media snapshots without
+    /// introducing backward yanks or jitter across word/line boundaries.
+    private func reconcileClock(snapshot snap: MediaSnapshot, isNew: Bool) {
+        let now = Date.now
+        let rtt = snap.receivedAt.timeIntervalSince(snap.sentAt)
+        guard snap.elapsed >= 0, snap.elapsed.isFinite else { return }
+
+        if snap.source.reportsQuantizedSeconds {
+            reconcileQuantizedClock(snapshot: snap, isNew: isNew, rtt: max(0, min(0.4, rtt)), now: now)
+            return
+        }
+
+        // Sub-second sources (Apple Music, Spotify): exact RadianTweaks Player.swift reconciliation.
+        guard rtt >= 0, rtt < 0.4 else { return }
+        let liveTime = snap.elapsed + (snap.isPlaying ? (rtt * 0.5) * song.playbackRate : 0)
+
+        if isNew {
+            hasClockLock = true
+            driftStreak = 0
+            lastReportedElapsed = snap.elapsed
+            lastReportedPlaying = snap.isPlaying
+            song.move(to: liveTime, notify: true)
+            return
+        }
+
+        // Stale-elapsed-time guard: never re-stamp identical elapsed values with `.now` while playing.
+        let elapsedChanged = abs(snap.elapsed - lastReportedElapsed) > 0.001
+        let playingChanged = snap.isPlaying != lastReportedPlaying
+        lastReportedElapsed = snap.elapsed
+        lastReportedPlaying = snap.isPlaying
+
+        if !elapsedChanged && !playingChanged && snap.isPlaying {
+            return
+        }
+
+        let predicted = song.position(at: now)
+        let diff = liveTime - predicted
+
+        if !hasClockLock {
+            hasClockLock = true
+            driftStreak = 0
+            if abs(diff) > 0.06 || !snap.isPlaying {
+                song.move(to: liveTime, notify: abs(diff) > 0.35 || !snap.isPlaying)
+            }
+            return
+        }
+
+        if abs(diff) > 0.75 || playingChanged {
+            driftStreak = 0
+            song.move(to: liveTime, notify: true)
+        } else if abs(diff) > 0.18 {
+            let sign = diff > 0 ? 1 : -1
+            if sign == lastDriftSign {
+                driftStreak += 1
+                if driftStreak >= 2 {
+                    driftStreak = 0
+                    song.move(to: predicted + diff * 0.5, notify: !snap.isPlaying)
+                }
+            } else {
+                lastDriftSign = sign
+                driftStreak = 1
+            }
+        } else {
+            driftStreak = 0
+        }
+    }
+
+    /// Reconciles integer-second sources (Kaset) by locking onto exact integer second transitions (`N -> N+1`)
+    /// so repeated polls of the same integer second never yank the local running clock backward.
+    private func reconcileQuantizedClock(snapshot snap: MediaSnapshot, isNew: Bool, rtt: Double, now: Date) {
+        let reportedSec = Int(snap.elapsed.rounded(.towardZero))
+        let prevSec = lastQuantizedSecond
+        let prevPollDate = lastQuantizedPollDate
+        let playingChanged = snap.isPlaying != lastReportedPlaying
+
+        lastQuantizedSecond = reportedSec
+        lastQuantizedPollDate = now
+        lastReportedElapsed = snap.elapsed
+        lastReportedPlaying = snap.isPlaying
+
+        if isNew {
+            hasClockLock = false
+            driftStreak = 0
+            lastQuantizedAdvanceDate = now
+            let initialEstimate = snap.isPlaying ? Double(reportedSec) + 0.35 : Double(reportedSec)
+            song.move(to: initialEstimate, notify: true)
+            return
+        }
+
+        if !snap.isPlaying {
+            let current = song.position(at: now)
+            // Keep fractional position inside the reported second when paused, otherwise snap cleanly.
+            if current < Double(reportedSec) || current >= Double(reportedSec) + 1.0 || playingChanged {
+                song.move(to: Double(reportedSec), notify: true)
+            } else {
+                song.move(to: current, notify: playingChanged)
+            }
+            return
+        }
+
+        // Actively playing: check if the reported integer second changed.
+        if let prevSec {
+            let deltaSec = reportedSec - prevSec
+            if deltaSec == 0 {
+                // Same integer second — DO NOT yank backward unless the local clock ran way ahead (> 1.8s)
+                // indicating a stall or buffer wait.
+                let predicted = song.position(at: now)
+                if predicted - Double(reportedSec) > 1.8 {
+                    song.move(to: Double(reportedSec) + 0.5, notify: true)
+                }
+                return
+            }
+
+            lastQuantizedAdvanceDate = now
+            let pollGap = prevPollDate.map { min(0.8, max(0, now.timeIntervalSince($0))) } ?? 0.35
+            let edgeTime = Double(reportedSec) + (pollGap * 0.5) + (rtt * 0.5)
+
+            if deltaSec < 0 || deltaSec >= 2 {
+                // External seek or skip within the same track.
+                hasClockLock = true
+                driftStreak = 0
+                song.move(to: edgeTime, notify: true)
+                return
+            }
+
+            // Clean +1 second edge! Reconcile with the exact same lock & 2-sample smooth blend discipline.
+            let predicted = song.position(at: now)
+            let diff = edgeTime - predicted
+            if !hasClockLock {
+                hasClockLock = true
+                driftStreak = 0
+                if abs(diff) > 0.08 {
+                    song.move(to: edgeTime, notify: abs(diff) > 0.45)
+                }
+            } else if abs(diff) > 0.85 {
+                driftStreak = 0
+                song.move(to: edgeTime, notify: true)
+            } else if abs(diff) > 0.24 {
+                let sign = diff > 0 ? 1 : -1
+                if sign == lastDriftSign {
+                    driftStreak += 1
+                    if driftStreak >= 2 {
+                        driftStreak = 0
+                        song.move(to: predicted + diff * 0.5, notify: false)
+                    }
+                } else {
+                    lastDriftSign = sign
+                    driftStreak = 1
+                }
+            } else {
+                driftStreak = 0
+            }
+        } else {
+            song.move(to: Double(reportedSec) + 0.35, notify: playingChanged)
+        }
+    }
+
+    private func loseSong() {
+        guard song.hasTrack, loseSongWorkItem == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.lyricsTask?.cancel()
+            self.lyricsTask = nil
+            self.lastLyricsKey = ""
+            self.lastReportedElapsed = -1
+            self.lastReportedPlaying = false
+            self.lastQuantizedSecond = nil
+            self.lastQuantizedPollDate = nil
+            self.lastQuantizedAdvanceDate = nil
+            self.clockGeneration &+= 1
+            self.hasClockLock = false
+            self.driftStreak = 0
+            self.song.hasTrack = false
+            self.song.title = ""
+            self.song.artist = ""
+            self.song.album = ""
+            self.song.videoID = nil
+            self.song.sourceApp = nil
+            self.song.isPlaying = false
+            self.song.length = 0
+            self.song.canSeek = false
+            self.song.lyrics = .idle
+            self.song.move(to: 0, notify: true)
+            self.loseSongWorkItem = nil
+            self.onDiscreteStateChange?()
+            self.updatePollingAndShelfHold()
+        }
+        loseSongWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7, execute: work)
+    }
+
+    private func scheduleRecheck() {
+        recheckWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.recheckWorkItem = nil
+            self.refreshNow()
+        }
+        recheckWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7, execute: work)
+    }
+
+    // MARK: - Lyrics Fetch Lifecycle
+
+    private func syncLyricsForCurrentSong(force: Bool = false, bypassCache: Bool = false) {
+        let key = LyricsClient.cacheKey(title: song.title, artist: song.artist, videoID: song.videoID)
+        if !force, key == lastLyricsKey, song.lyrics != .idle { return }
+        if !bypassCache, !force, let hit = LyricsClient.cached(title: song.title, artist: song.artist, videoID: song.videoID) {
+            lastLyricsKey = key
+            withAnimation(LyricsMotion.animation) { song.lyrics = hit }
+            onDiscreteStateChange?()
+            return
+        }
+        guard !song.title.isEmpty else { return }
+        lastLyricsKey = key
+        lyricsTask?.cancel()
+        song.lyrics = .loading
+        onDiscreteStateChange?()
+
+        let title = song.title
+        let artist = song.artist
+        let album = song.album
+        let length = song.length
+        let videoID = song.videoID
+        lyricsTask = Task { [weak self] in
+            let result = await LyricsClient.fetch(
+                title: title,
+                artist: artist,
+                album: album,
+                duration: length,
+                videoID: videoID,
+                bypassCache: bypassCache
+            )
+            await MainActor.run {
+                guard let self, !Task.isCancelled, self.lastLyricsKey == key else { return }
+                withAnimation(LyricsMotion.animation) { self.song.lyrics = result }
+                self.onDiscreteStateChange?()
+            }
+        }
+    }
+}
