@@ -1,4 +1,6 @@
 import AppKit
+import CoreImage
+import CoreText
 import Observation
 import QuartzCore
 import SwiftUI
@@ -22,11 +24,15 @@ struct LyricInk: ShapeStyle {
 
 private struct LyricsCursor: Equatable {
     let focus: Int
+    let interludeUpcoming: Int?
     let isOpen: Bool
     let width: CGFloat
     let height: CGFloat
     let lyricsRevision: Int
     let fontWeightRaw: Int
+    let fontSizeBucket: Int
+    let bgScaleBucket: Int
+    let dotsSlotHeightBucket: Int
 }
 
 private struct StageClockTrigger: Equatable {
@@ -45,6 +51,7 @@ private struct StageClockTrigger: Equatable {
 final class LyricsStageClock {
     var activeSet: Set<Int> = []
     var focus: Int = 0
+    var interlude: InstrumentalInterlude?
     @ObservationIgnored var hasSynced = false
 
     @ObservationIgnored private var wakeItem: DispatchWorkItem?
@@ -56,20 +63,24 @@ final class LyricsStageClock {
         guard case .loaded(let lines, let synced, _) = song.lyrics, !lines.isEmpty else {
             if !activeSet.isEmpty { activeSet = [] }
             if focus != 0 { focus = 0 }
+            if interlude != nil { interlude = nil }
             return
         }
 
         guard synced else {
             if !activeSet.isEmpty { activeSet = [] }
             if focus != 0 { focus = 0 }
+            if interlude != nil { interlude = nil }
             return
         }
 
         let pos = song.position(at: .now)
         let nextActive = song.lyrics.activeIndices(at: pos)
         let nextFocus = song.lyrics.focusIndex(at: pos) ?? 0
+        let nextInterlude = song.lyrics.instrumentalInterlude(at: pos)
         if activeSet != nextActive { activeSet = nextActive }
         if focus != nextFocus { focus = nextFocus }
+        if interlude != nextInterlude { interlude = nextInterlude }
 
         guard isOpen, song.isPlaying else { return }
         guard let nextTime = song.lyrics.nextTransitionTime(after: pos) else { return }
@@ -108,6 +119,7 @@ struct ExpandedLyricsStage: View {
     let fontScale: CGFloat
     let onRetry: () -> Void
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var stageClock = LyricsStageClock()
     @State private var displayOffset: CGFloat?
     @State private var previousOffset: CGFloat?
@@ -200,7 +212,11 @@ struct ExpandedLyricsStage: View {
     @ViewBuilder
     private func loadedStage(lines: [LyricLine], synced: Bool, credit: LyricsCredit?, lyricsRevision: Int) -> some View {
         let weight = song.lyricFontWeight
-        let layout = LyricsLayout.cached(for: lines, revision: lyricsRevision, width: stageWidth, fontScale: fontScale, weight: weight)
+        let bgScale = song.bgLyricFontScale
+        let dotsConfig = song.instrumentalDotsConfig
+        let effectiveFontScale = fontScale
+        let layout = LyricsLayout.cached(for: lines, revision: lyricsRevision, width: stageWidth, fontScale: effectiveFontScale, bgScale: bgScale, weight: weight)
+        let usePlusLighterLyrics = (inkBase == .white) || (inkBase == nil && colorScheme == .dark)
         let currentAnchorY = anchorY
         let currentHeight = stageHeight
         let currentWidth = stageWidth
@@ -214,10 +230,20 @@ struct ExpandedLyricsStage: View {
         let rawFocus: Int = synced
             ? (stageClock.hasSynced ? stageClock.focus : (song.lyrics.focusIndex(at: song.position(at: .now)) ?? 0))
             : 0
+        let activeInterlude: InstrumentalInterlude? = synced
+            ? (stageClock.hasSynced ? stageClock.interlude : song.lyrics.instrumentalInterlude(at: song.position(at: .now)))
+            : nil
         let focus = synced ? min(rawFocus, max(0, layout.lines.count - 1)) : 0
-        let targetOffset: CGFloat = synced && focus < layout.lines.count
-            ? currentAnchorY - layout.lines[focus].midY
-            : LyricsLayout.topPadding
+        let dotsRowH: CGFloat = max(10, (dotsConfig.maxDotSize * (1.0 + CGFloat(dotsConfig.pulseIntensity)) + dotsConfig.verticalPadding * 2).rounded())
+        let interludeShiftStep: CGFloat = dotsRowH + LyricsLayout.lineGap
+        let targetOffset: CGFloat = {
+            guard synced, !layout.lines.isEmpty else { return LyricsLayout.topPadding }
+            if let activeInterlude, activeInterlude.upcomingLineIndex < layout.lines.count {
+                let dotsMidY = layout.lines[activeInterlude.upcomingLineIndex].originY + dotsRowH * 0.5
+                return currentAnchorY - dotsMidY
+            }
+            return focus < layout.lines.count ? (currentAnchorY - layout.lines[focus].midY) : LyricsLayout.topPadding
+        }()
         let baseOffset = (isOpen && isTrackingLive) ? (displayOffset ?? targetOffset) : targetOffset
         let effectiveOffset = baseOffset + browseState.lyricsBrowseOffset
         let prevEffective = (isOpen && isTrackingLive ? (previousOffset ?? baseOffset) : targetOffset) + browseState.lyricsBrowseOffset
@@ -231,33 +257,68 @@ struct ExpandedLyricsStage: View {
             layout: layout,
             baseOffset: baseOffset,
             viewportSize: CGSize(width: currentWidth, height: currentHeight),
-            extraFooterHeight: creditFooterExtra
+            extraFooterHeight: creditFooterExtra + (activeInterlude != nil ? interludeShiftStep : 0),
+            interludeUpcomingIndex: activeInterlude?.upcomingLineIndex,
+            interludeSlotHeight: activeInterlude != nil ? interludeShiftStep : 0
         )
         let hoveredID = interactionFeedback.hoveredLineID
         let pressedID = interactionFeedback.pressedLineID
-        let creditScreenY = creditContentY + effectiveOffset
+        let creditShift: CGFloat = activeInterlude != nil ? interludeShiftStep : 0
+        let creditScreenY = creditContentY + creditShift + effectiveOffset
         let showCredit = credit != nil && creditScreenY >= -48 && creditScreenY <= currentHeight + 80
         let cursor = LyricsCursor(
             focus: focus,
+            interludeUpcoming: activeInterlude?.upcomingLineIndex,
             isOpen: isOpen,
             width: currentWidth.rounded(),
             height: currentHeight.rounded(),
             lyricsRevision: lyricsRevision,
-            fontWeightRaw: weight.rawValue
+            fontWeightRaw: weight.rawValue,
+            fontSizeBucket: Int((effectiveFontScale * 1000).rounded()),
+            bgScaleBucket: Int((bgScale * 100).rounded()),
+            dotsSlotHeightBucket: Int(dotsRowH.rounded())
         )
 
         ZStack(alignment: .topLeading) {
+            if let activeInterlude, activeInterlude.upcomingLineIndex < layout.lines.count {
+                let dotsY = layout.lines[activeInterlude.upcomingLineIndex].originY + effectiveOffset
+                InstrumentalProgressDotsView(
+                    song: song,
+                    interlude: activeInterlude,
+                    config: dotsConfig,
+                    inkBase: inkBase,
+                    isOpen: isOpen
+                )
+                .padding(.leading, activeInterlude.alignment == .leading ? dotsConfig.leadingPadding : 0)
+                .padding(.trailing, activeInterlude.alignment == .trailing ? dotsConfig.leadingPadding : 0)
+                .frame(width: layout.contentWidth, height: dotsRowH, alignment: activeInterlude.alignment == .trailing ? .trailing : .leading)
+                .offset(x: LyricsLayout.horizontalPadding, y: dotsY)
+                .transition(.opacity)
+            }
+
             ForEach(visible, id: \.self) { idx in
                 let line = lines[idx]
                 let placed = layout.lines[idx]
                 let isCurrent = activeSet.contains(line.id)
                 let isHovered = synced && song.canSeek && hoveredID == line.id
                 let isPressed = synced && song.canSeek && pressedID == line.id
-                let isPast = activeSet.min().map { line.id < $0 } ?? false
-                let distance = isCurrent
-                    ? 0
-                    : (activeSet.map { abs(line.id - $0) }.min() ?? abs(line.id - focus))
-                let yPos = placed.originY + effectiveOffset
+                let isPast: Bool = {
+                    if let minActive = activeSet.min() { return line.id < minActive }
+                    if let activeInterlude { return line.id < activeInterlude.upcomingLineIndex }
+                    return false
+                }()
+                let distance: Int = {
+                    if isCurrent { return 0 }
+                    if let minDist = activeSet.map({ abs(line.id - $0) }).min() { return minDist }
+                    if let activeInterlude {
+                        return line.id >= activeInterlude.upcomingLineIndex
+                            ? (line.id - activeInterlude.upcomingLineIndex + 1)
+                            : (activeInterlude.upcomingLineIndex - line.id)
+                    }
+                    return abs(line.id - focus)
+                }()
+                let interludeShiftY: CGFloat = (activeInterlude.map { idx >= $0.upcomingLineIndex } ?? false) ? interludeShiftStep : 0
+                let yPos = placed.originY + interludeShiftY + effectiveOffset
                 let inViewport = yPos + placed.height >= -20 && yPos <= currentHeight + 20
                 let blurRadius: CGFloat = (!isOpen || !synced || isCurrent || isHovered || isPressed || browseState.isBrowsingLyrics || !inViewport)
                     ? 0
@@ -295,6 +356,7 @@ struct ExpandedLyricsStage: View {
                     inkBase: inkBase
                 )
                 .offset(x: LyricsLayout.horizontalPadding, y: yPos)
+                .animation(LyricsMotion.isReduced ? .easeOut(duration: 0.14) : .spring(response: 0.44, dampingFraction: 0.88), value: interludeShiftY)
             }
 
             if showCredit, let credit {
@@ -306,6 +368,7 @@ struct ExpandedLyricsStage: View {
                     .offset(x: LyricsLayout.horizontalPadding, y: creditScreenY)
             }
         }
+        .animation(LyricsMotion.isReduced ? .easeOut(duration: 0.16) : .spring(response: 0.38, dampingFraction: 0.86), value: activeInterlude != nil)
         .frame(width: currentWidth, height: currentHeight, alignment: .topLeading)
         .clipped()
         .mask {
@@ -317,29 +380,41 @@ struct ExpandedLyricsStage: View {
                     .frame(height: fadeHeight)
             }
         }
+        .blendMode(usePlusLighterLyrics ? .plusLighter : .normal)
         .onAppear {
             stageClock.sync(song: song, isOpen: isOpen)
             let initialFocus = synced ? min(stageClock.focus, max(0, layout.lines.count - 1)) : 0
-            let initialOffset: CGFloat = synced && initialFocus < layout.lines.count
-                ? currentAnchorY - layout.lines[initialFocus].midY
-                : LyricsLayout.topPadding
+            let initialOffset: CGFloat = {
+                guard synced, !layout.lines.isEmpty else { return LyricsLayout.topPadding }
+                if let il = stageClock.interlude, il.upcomingLineIndex < layout.lines.count {
+                    return currentAnchorY - (layout.lines[il.upcomingLineIndex].originY + dotsRowH * 0.5)
+                }
+                return initialFocus < layout.lines.count ? (currentAnchorY - layout.lines[initialFocus].midY) : LyricsLayout.topPadding
+            }()
             snapOffset(initialOffset, tracking: isOpen)
         }
         .onChange(of: cursor) { old, next in
             let nextWeight = LyricFontWeightOption(rawValue: next.fontWeightRaw) ?? .semibold
-            let freshLayout = LyricsLayout.cached(for: lines, revision: next.lyricsRevision, width: next.width, fontScale: fontScale, weight: nextWeight)
+            let nextScale = CGFloat(next.fontSizeBucket) / 1000.0
+            let nextBgScale = CGFloat(next.bgScaleBucket) / 100.0
+            let freshLayout = LyricsLayout.cached(for: lines, revision: next.lyricsRevision, width: next.width, fontScale: nextScale, bgScale: nextBgScale, weight: nextWeight)
+            let nextSlotH = CGFloat(next.dotsSlotHeightBucket)
             let nextAnchor = next.height * (next.height < 100 ? 0.48 : 0.42)
-            let nextOffset: CGFloat = synced && next.focus < freshLayout.lines.count
-                ? nextAnchor - freshLayout.lines[next.focus].midY
-                : LyricsLayout.topPadding
+            let nextOffset: CGFloat = {
+                guard synced, !freshLayout.lines.isEmpty else { return LyricsLayout.topPadding }
+                if let upcoming = next.interludeUpcoming, upcoming < freshLayout.lines.count {
+                    return nextAnchor - (freshLayout.lines[upcoming].originY + nextSlotH * 0.5)
+                }
+                return next.focus < freshLayout.lines.count ? (nextAnchor - freshLayout.lines[next.focus].midY) : LyricsLayout.topPadding
+            }()
             if old.lyricsRevision != next.lyricsRevision {
                 browseState.resetLyricsBrowse(animated: false)
                 snapOffset(nextOffset, tracking: next.isOpen)
             } else if !next.isOpen {
                 snapOffset(nextOffset, tracking: false)
-            } else if !old.isOpen || old.width != next.width || old.height != next.height || old.fontWeightRaw != next.fontWeightRaw || !isTrackingLive || LyricsMotion.isReduced {
+            } else if !old.isOpen || old.width != next.width || old.height != next.height || old.fontWeightRaw != next.fontWeightRaw || old.fontSizeBucket != next.fontSizeBucket || old.bgScaleBucket != next.bgScaleBucket || old.dotsSlotHeightBucket != next.dotsSlotHeightBucket || !isTrackingLive || LyricsMotion.isReduced {
                 snapOffset(nextOffset, tracking: true)
-            } else if synced, old.focus != next.focus, abs((displayOffset ?? nextOffset) - nextOffset) > 0.5 {
+            } else if synced, (old.focus != next.focus || old.interludeUpcoming != next.interludeUpcoming), abs((displayOffset ?? nextOffset) - nextOffset) > 0.5 {
                 previousOffset = displayOffset ?? nextOffset
                 withAnimation(.spring(response: 0.44, dampingFraction: 0.88)) {
                     displayOffset = nextOffset
@@ -462,6 +537,7 @@ private enum LyricGlyphBitmapCache {
         let fontDescriptorHash: Int
         let scaleBucket: Int
         let colorKey: UInt32
+        let excludedMask: UInt64
     }
 
     struct Entry {
@@ -473,6 +549,16 @@ private enum LyricGlyphBitmapCache {
     private static var order: [Key] = []
     private static var storage: [Key: Entry] = [:]
 
+    static func exclusionSignature(_ indices: Set<Int>) -> UInt64 {
+        guard !indices.isEmpty else { return 0 }
+        var hash: UInt64 = 1469598103934665603
+        for idx in indices.sorted() {
+            hash ^= UInt64(idx &+ 1)
+            hash = hash &* 1099511628211
+        }
+        return hash == 0 ? 1 : hash
+    }
+
     static func image(
         for block: PlacedBlock,
         lyricsRevision: Int,
@@ -483,9 +569,11 @@ private enum LyricGlyphBitmapCache {
         tracking: CGFloat,
         nsColor: NSColor,
         colorKey: UInt32,
-        scale: CGFloat
+        scale: CGFloat,
+        excludedSpanIndices: Set<Int> = []
     ) -> Entry? {
         let clampedScale = max(1.0, min(3.0, scale))
+        let excludedMask = exclusionSignature(excludedSpanIndices)
         let key = Key(
             lyricsRevision: lyricsRevision,
             lineID: lineID,
@@ -494,7 +582,8 @@ private enum LyricGlyphBitmapCache {
             fontBucket: Int((nsFont.pointSize * 10).rounded()),
             fontDescriptorHash: nsFont.fontDescriptor.hash,
             scaleBucket: Int((clampedScale * 100).rounded()),
-            colorKey: colorKey
+            colorKey: colorKey,
+            excludedMask: excludedMask
         )
         if let hit = storage[key] { return hit }
 
@@ -531,7 +620,7 @@ private enum LyricGlyphBitmapCache {
             .kern: tracking,
             .foregroundColor: nsColor.withAlphaComponent(1.0)
         ]
-        for item in block.spans {
+        for (spanIdx, item) in block.spans.enumerated() where !excludedSpanIndices.contains(spanIdx) {
             (item.span.text as NSString).draw(
                 at: NSPoint(x: item.x + imagePad, y: item.y + imagePad),
                 withAttributes: attrs
@@ -549,6 +638,178 @@ private enum LyricGlyphBitmapCache {
         }
         order.append(key)
         storage[key] = entry
+        return entry
+    }
+}
+
+/// Bounded LRU cache of pre-rasterized belted word glyph bitmaps (for exact-kerning per-character
+/// wave slicing) and pure `CIGaussianBlur` per-character aura bitmaps. Normal lines allocate 0 entries
+/// and belted playback runs 100% on the GPU via CoreAnimation keyframes (~0% CPU).
+@MainActor
+private enum LyricWordGlowBitmapCache {
+    static let glyphPad: CGFloat = 4
+    private static let maxWordEntries = 32
+    private static let maxCharGlowEntries = 180
+    private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+
+    struct WordKey: Hashable {
+        let lyricsRevision: Int
+        let lineID: Int
+        let isBackground: Bool
+        let wordIndex: Int
+        let widthBucket: Int
+        let fontBucket: Int
+        let fontDescriptorHash: Int
+        let scaleBucket: Int
+        let colorKey: UInt32
+    }
+
+    struct CharGlowKey: Hashable {
+        let wordKey: WordKey
+        let charIndex: Int
+    }
+
+    struct Entry {
+        let image: CGImage
+        let logicalSize: CGSize
+        let pad: CGFloat
+        let scale: CGFloat
+    }
+
+    private static var wordOrder: [WordKey] = []
+    private static var wordStorage: [WordKey: Entry] = [:]
+    private static var charGlowOrder: [CharGlowKey] = []
+    private static var charGlowStorage: [CharGlowKey: Entry] = [:]
+
+    static func wordGlyphImage(
+        for spans: [PlacedSpan],
+        boundingRect: CGRect,
+        lyricsRevision: Int,
+        lineID: Int,
+        isBackground: Bool,
+        wordIndex: Int,
+        contentWidth: CGFloat,
+        nsFont: NSFont,
+        tracking: CGFloat,
+        nsColor: NSColor,
+        colorKey: UInt32,
+        scale: CGFloat
+    ) -> (key: WordKey, entry: Entry)? {
+        let clampedScale = max(1.0, min(3.0, scale))
+        let key = WordKey(
+            lyricsRevision: lyricsRevision,
+            lineID: lineID,
+            isBackground: isBackground,
+            wordIndex: wordIndex,
+            widthBucket: Int(contentWidth.rounded()),
+            fontBucket: Int((nsFont.pointSize * 10).rounded()),
+            fontDescriptorHash: nsFont.fontDescriptor.hash,
+            scaleBucket: Int((clampedScale * 100).rounded()),
+            colorKey: colorKey
+        )
+        if let hit = wordStorage[key] { return (key, hit) }
+
+        let pad = glyphPad
+        let logicalW = ceil(boundingRect.width) + pad * 2
+        let logicalH = ceil(boundingRect.height) + pad * 2
+        let pxW = max(1, Int(ceil(logicalW * clampedScale)))
+        let pxH = max(1, Int(ceil(logicalH * clampedScale)))
+
+        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        guard let ctx = CGContext(
+            data: nil,
+            width: pxW,
+            height: pxH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: bitmapInfo
+        ) else {
+            return nil
+        }
+
+        ctx.setShouldAntialias(true)
+        ctx.setAllowsFontSmoothing(true)
+        ctx.setShouldSmoothFonts(false)
+        ctx.translateBy(x: 0, y: CGFloat(pxH))
+        ctx.scaleBy(x: clampedScale, y: -clampedScale)
+
+        let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: true)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = nsCtx
+
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: nsFont,
+            .kern: tracking,
+            .foregroundColor: nsColor.withAlphaComponent(1.0)
+        ]
+        for item in spans {
+            (item.span.text as NSString).draw(
+                at: NSPoint(x: (item.x - boundingRect.minX) + pad, y: (item.y - boundingRect.minY) + pad),
+                withAttributes: attrs
+            )
+        }
+        NSGraphicsContext.restoreGraphicsState()
+
+        guard let cgImage = ctx.makeImage() else { return nil }
+        let entry = Entry(image: cgImage, logicalSize: CGSize(width: logicalW, height: logicalH), pad: pad, scale: clampedScale)
+
+        if wordOrder.count >= maxWordEntries, let oldest = wordOrder.first {
+            wordOrder.removeFirst()
+            wordStorage.removeValue(forKey: oldest)
+        }
+        wordOrder.append(key)
+        wordStorage[key] = entry
+        return (key, entry)
+    }
+
+    /// Generates and caches a pure `CIGaussianBlur` aura bitmap for a single sliced letter of a
+    /// belted word so each rising character carries an unclipped circular glow halo with 0% CPU.
+    static func charGlowImage(
+        from wordEntry: Entry,
+        wordKey: WordKey,
+        charIndex: Int,
+        sliceMinX: CGFloat,
+        sliceWidth: CGFloat,
+        fontSize: CGFloat
+    ) -> Entry? {
+        let key = CharGlowKey(wordKey: wordKey, charIndex: charIndex)
+        if let hit = charGlowStorage[key] { return hit }
+
+        let scale = wordEntry.scale
+        let wordPxW = wordEntry.image.width
+        let wordPxH = wordEntry.image.height
+        let cropX = max(0, min(wordPxW - 1, Int((sliceMinX * scale).rounded())))
+        let cropMaxX = max(cropX + 1, min(wordPxW, Int(((sliceMinX + sliceWidth) * scale).rounded())))
+        let cropPxW = max(1, cropMaxX - cropX)
+        guard let cropped = wordEntry.image.cropping(to: CGRect(x: cropX, y: 0, width: cropPxW, height: wordPxH)) else {
+            return nil
+        }
+
+        let blurSigma = min(7.8, max(4.4, fontSize * 0.28))
+        let glowPad = ceil(blurSigma * 3.4) + 4
+        let glowPadPx = Int(ceil(glowPad * scale))
+        let outPxW = cropPxW + glowPadPx * 2
+        let outPxH = wordPxH + glowPadPx * 2
+        let fullRect = CGRect(x: 0, y: 0, width: outPxW, height: outPxH)
+
+        let shifted = CIImage(cgImage: cropped)
+            .transformed(by: CGAffineTransform(translationX: CGFloat(glowPadPx), y: CGFloat(glowPadPx)))
+        let blurredCI = shifted
+            .applyingGaussianBlur(sigma: Double(blurSigma * scale))
+            .cropped(to: fullRect)
+        guard let cgImage = ciContext.createCGImage(blurredCI, from: fullRect) else { return nil }
+
+        let logicalW = CGFloat(outPxW) / scale
+        let logicalH = CGFloat(outPxH) / scale
+        let entry = Entry(image: cgImage, logicalSize: CGSize(width: logicalW, height: logicalH), pad: CGFloat(glowPadPx) / scale, scale: scale)
+
+        if charGlowOrder.count >= maxCharGlowEntries, let oldest = charGlowOrder.first {
+            charGlowOrder.removeFirst()
+            charGlowStorage.removeValue(forKey: oldest)
+        }
+        charGlowOrder.append(key)
+        charGlowStorage[key] = entry
         return entry
     }
 }
@@ -588,6 +849,7 @@ private struct WordSyncedBlockView: View {
         let isPlaying = isCurrent ? song.isPlaying : false
         let playbackRate = isCurrent ? song.playbackRate : 1.0
         let syncToken = isCurrent ? (song.seekRevision &* 31 &+ song.clockRevision) : 0
+        let wordWaveConfig = song.wordWaveConfig
 
         WordSyncedBlockRepresentable(
             song: song,
@@ -604,6 +866,7 @@ private struct WordSyncedBlockView: View {
             inactiveOpacity: inactiveOpacity,
             nsColor: nsColor,
             colorKey: colorKey,
+            wordWaveConfig: wordWaveConfig,
             isCurrent: isCurrent,
             isOpen: isOpen,
             isPlaying: isPlaying,
@@ -655,6 +918,7 @@ private struct WordSyncedBlockRepresentable: NSViewRepresentable {
     let inactiveOpacity: Double
     let nsColor: NSColor
     let colorKey: UInt32
+    let wordWaveConfig: LyricWordWaveConfig
     let isCurrent: Bool
     let isOpen: Bool
     let isPlaying: Bool
@@ -691,6 +955,7 @@ private struct WordSyncedBlockRepresentable: NSViewRepresentable {
             inactiveOpacity: inactiveOpacity,
             nsColor: nsColor,
             colorKey: colorKey,
+            wordWaveConfig: wordWaveConfig,
             isCurrent: isCurrent,
             isOpen: isOpen,
             isPlaying: isPlaying,
@@ -711,19 +976,66 @@ private final class WordSyncedBlockNSView: NSView {
         let halfFeather: CGFloat
     }
 
+    private struct BeltedWordSpec {
+        let wordIndex: Int
+        let spanIndices: [Int]
+        let spans: [PlacedSpan]
+        let rect: CGRect
+        let start: Double
+        let end: Double
+        let durationGrowth: Double
+    }
+
+    private struct BeltedCharSlice {
+        let charIndex: Int
+        let sliceMinXInBitmap: CGFloat
+        let sliceWidth: CGFloat
+        let globalMinX: CGFloat
+        let charStart: Double
+        let charEnd: Double
+        let normCenter: Double
+    }
+
+    private struct BeltedCharLayer {
+        let slice: BeltedCharSlice
+        let charRoot: CALayer
+        let dimCharLayer: CALayer
+        let litCharLayer: CALayer
+        let litMaskLayer: CALayer
+        let litMaskCenterOffset: CGFloat
+        let glowLayer: CALayer?
+        let glowMaskLayer: CALayer?
+        let glowMaskCenterOffset: CGFloat
+        let glowPad: CGFloat
+    }
+
+    private struct BeltedWordLayer {
+        let spec: BeltedWordSpec
+        let halfFeather: CGFloat
+        let chars: [BeltedCharLayer]
+    }
+
     private struct BitmapIdentity: Equatable {
         let lyricsRevision: Int
         let lineID: Int
         let isBackground: Bool
         let widthBucket: Int
+        let fontBucket: Int
+        let fontDescriptorHash: Int
         let scaleBucket: Int
         let colorKey: UInt32
+        let excludedMask: UInt64
     }
 
     private let dimLayer = CALayer()
     private let litContainer = CALayer()
+    private let beltedContainer = CALayer()
     private var phraseLayers: [PhraseLayer] = []
+    private var beltedWords: [BeltedWordSpec] = []
+    private var beltedSpanIndices: Set<Int> = []
+    private var beltedWordLayers: [BeltedWordLayer] = []
     private var hasBuiltPhraseLayers = false
+    private var hasBuiltBeltedLayers = false
 
     private var currentBitmapID: BitmapIdentity?
     private var currentEntry: LyricGlyphBitmapCache.Entry?
@@ -742,6 +1054,7 @@ private final class WordSyncedBlockNSView: NSView {
     private var inactiveOpacity: Double = 0.3
     private var nsColor: NSColor = .white
     private var colorKey: UInt32 = 0xFFFFFF
+    private var wordWaveConfig = LyricWordWaveConfig()
 
     private var isCurrent = false
     private var isOpen = false
@@ -782,6 +1095,10 @@ private final class WordSyncedBlockNSView: NSView {
             litContainer.opacity = isCurrent ? litContainer.opacity : 0
             root.addSublayer(litContainer)
         }
+        if beltedContainer.superlayer !== root {
+            beltedContainer.masksToBounds = false
+            root.addSublayer(beltedContainer)
+        }
     }
 
     override func viewDidMoveToWindow() {
@@ -794,8 +1111,12 @@ private final class WordSyncedBlockNSView: NSView {
         }
         let scale = resolvedScale()
         let updatedBitmap = ensureGlyphBitmap(for: block, scale: scale)
-        if updatedBitmap && hasBuiltPhraseLayers {
-            applyGlyphImageToPhraseLayers()
+        if updatedBitmap {
+            if hasBuiltPhraseLayers { applyGlyphImageToPhraseLayers() }
+            if hasBuiltBeltedLayers { rebuildBeltedWordLayers(scale: scale) }
+        }
+        if !beltedWords.isEmpty && !hasBuiltBeltedLayers {
+            rebuildBeltedWordLayers(scale: scale)
         }
         if isCurrent {
             ensurePhraseLayersBuilt(for: block)
@@ -806,9 +1127,14 @@ private final class WordSyncedBlockNSView: NSView {
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
         guard let block, window != nil else { return }
-        let updatedBitmap = ensureGlyphBitmap(for: block, scale: resolvedScale())
-        if updatedBitmap && hasBuiltPhraseLayers {
-            applyGlyphImageToPhraseLayers()
+        let scale = resolvedScale()
+        let updatedBitmap = ensureGlyphBitmap(for: block, scale: scale)
+        if updatedBitmap {
+            if hasBuiltPhraseLayers { applyGlyphImageToPhraseLayers() }
+            if hasBuiltBeltedLayers {
+                rebuildBeltedWordLayers(scale: scale)
+                if isCurrent { syncSweepAnimations(for: block) }
+            }
         }
     }
 
@@ -827,6 +1153,7 @@ private final class WordSyncedBlockNSView: NSView {
         inactiveOpacity: Double,
         nsColor: NSColor,
         colorKey: UInt32,
+        wordWaveConfig: LyricWordWaveConfig,
         isCurrent: Bool,
         isOpen: Bool,
         isPlaying: Bool,
@@ -840,10 +1167,20 @@ private final class WordSyncedBlockNSView: NSView {
         let oldRate = self.playbackRate
         let oldSyncToken = self.syncToken
         let oldInactiveOpacity = self.inactiveOpacity
+        let oldWaveConfig = self.wordWaveConfig
+        let oldColorKey = self.colorKey
         let geometryChanged = (self.lyricsRevision != lyricsRevision)
             || (self.lineID != lineID)
             || (self.isBackground != isBackground)
             || (Int(self.contentWidth.rounded()) != Int(contentWidth.rounded()))
+            || (Int((self.fontSize * 10).rounded()) != Int((fontSize * 10).rounded()))
+            || (self.nsFont.fontDescriptor.hash != nsFont.fontDescriptor.hash)
+        let beltedMembershipChanged = geometryChanged
+            || !hasConfiguredOnce
+            || (oldWaveConfig.enabled != wordWaveConfig.enabled)
+            || abs(oldWaveConfig.minDuration - wordWaveConfig.minDuration) > 0.001
+        let waveParamsChanged = (oldWaveConfig != wordWaveConfig)
+        let colorChanged = (oldColorKey != colorKey)
 
         self.song = song
         self.block = block
@@ -859,6 +1196,7 @@ private final class WordSyncedBlockNSView: NSView {
         self.inactiveOpacity = inactiveOpacity
         self.nsColor = nsColor
         self.colorKey = colorKey
+        self.wordWaveConfig = wordWaveConfig
         self.isCurrent = isCurrent
         self.isOpen = isOpen
         self.isPlaying = isPlaying
@@ -868,10 +1206,19 @@ private final class WordSyncedBlockNSView: NSView {
         if geometryChanged {
             tearDownPhraseLayers()
         }
+        if beltedMembershipChanged {
+            beltedWords = Self.extractBeltedWords(from: block, config: wordWaveConfig)
+            beltedSpanIndices = Set(beltedWords.flatMap(\.spanIndices))
+            tearDownBeltedLayers()
+        }
 
-        let bitmapUpdated = ensureGlyphBitmap(for: block, scale: resolvedScale())
+        let scale = resolvedScale()
+        let bitmapUpdated = ensureGlyphBitmap(for: block, scale: scale)
         if bitmapUpdated && hasBuiltPhraseLayers {
             applyGlyphImageToPhraseLayers()
+        }
+        if !beltedWords.isEmpty && (!hasBuiltBeltedLayers || bitmapUpdated || colorChanged) {
+            rebuildBeltedWordLayers(scale: scale)
         }
 
         let animateOpacity = hasConfiguredOnce && !geometryChanged && (wasOpen == isOpen)
@@ -887,10 +1234,17 @@ private final class WordSyncedBlockNSView: NSView {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             litContainer.isHidden = false
+            for word in beltedWordLayers {
+                for ch in word.chars {
+                    ch.litCharLayer.isHidden = false
+                }
+            }
             CATransaction.commit()
 
             let needsSweepSync = !hasConfiguredOnce
                 || geometryChanged
+                || beltedMembershipChanged
+                || waveParamsChanged
                 || !wasCurrent
                 || wasOpen != isOpen
                 || wasPlaying != isPlaying
@@ -900,8 +1254,8 @@ private final class WordSyncedBlockNSView: NSView {
             if needsSweepSync {
                 syncSweepAnimations(for: block)
             }
-        } else if wasCurrent && animateOpacity && hasBuiltPhraseLayers {
-            // Freeze each phrase mask at its live on-screen presentation X while fading smoothly back to inactive.
+        } else if wasCurrent && animateOpacity && (hasBuiltPhraseLayers || hasBuiltBeltedLayers) {
+            // Freeze each phrase/belted mask at its live on-screen presentation X and gently settle wave lift back to 0.
             freezeMasksAtPresentation()
         } else {
             removeAllSweepAnimations()
@@ -910,12 +1264,22 @@ private final class WordSyncedBlockNSView: NSView {
                 CATransaction.setDisableActions(true)
                 litContainer.isHidden = true
                 litContainer.opacity = 0
+                for word in beltedWordLayers {
+                    for ch in word.chars {
+                        ch.litCharLayer.isHidden = true
+                        ch.litCharLayer.opacity = 0
+                        ch.glowLayer?.isHidden = true
+                        ch.glowLayer?.opacity = 0
+                        ch.charRoot.transform = CATransform3DIdentity
+                    }
+                }
                 CATransaction.commit()
             }
         }
 
         let opacityChanged = !hasConfiguredOnce
             || geometryChanged
+            || beltedMembershipChanged
             || wasCurrent != isCurrent
             || abs(oldInactiveOpacity - inactiveOpacity) > 0.001
 
@@ -937,15 +1301,26 @@ private final class WordSyncedBlockNSView: NSView {
         window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
     }
 
+    private var inkIsLight: Bool {
+        let r = Double((colorKey >> 16) & 0xFF) / 255.0
+        let g = Double((colorKey >> 8) & 0xFF) / 255.0
+        let b = Double(colorKey & 0xFF) / 255.0
+        return (0.2126 * r + 0.7152 * g + 0.0722 * b) > 0.5
+    }
+
     @discardableResult
     private func ensureGlyphBitmap(for block: PlacedBlock, scale: CGFloat) -> Bool {
+        let excludedMask = LyricGlyphBitmapCache.exclusionSignature(beltedSpanIndices)
         let id = BitmapIdentity(
             lyricsRevision: lyricsRevision,
             lineID: lineID,
             isBackground: isBackground,
             widthBucket: Int(contentWidth.rounded()),
+            fontBucket: Int((nsFont.pointSize * 10).rounded()),
+            fontDescriptorHash: nsFont.fontDescriptor.hash,
             scaleBucket: Int((max(1.0, min(3.0, scale)) * 100).rounded()),
-            colorKey: colorKey
+            colorKey: colorKey,
+            excludedMask: excludedMask
         )
         if id == currentBitmapID, currentEntry != nil {
             return false
@@ -961,7 +1336,8 @@ private final class WordSyncedBlockNSView: NSView {
             tracking: tracking,
             nsColor: nsColor,
             colorKey: colorKey,
-            scale: scale
+            scale: scale,
+            excludedSpanIndices: beltedSpanIndices
         ) else {
             return false
         }
@@ -976,12 +1352,15 @@ private final class WordSyncedBlockNSView: NSView {
         dimLayer.contentsScale = entry.scale
         dimLayer.frame = CGRect(x: -pad, y: -pad, width: entry.logicalSize.width, height: entry.logicalSize.height)
         litContainer.frame = CGRect(x: 0, y: 0, width: contentWidth, height: block.height)
+        beltedContainer.frame = CGRect(x: 0, y: 0, width: contentWidth, height: block.height)
         CATransaction.commit()
         return true
     }
 
     private func tearDownPhraseLayers() {
-        removeAllSweepAnimations()
+        for item in phraseLayers {
+            item.maskLayer.removeAnimation(forKey: "wordSweep")
+        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for item in phraseLayers {
@@ -994,15 +1373,229 @@ private final class WordSyncedBlockNSView: NSView {
         CATransaction.commit()
     }
 
+    private func tearDownBeltedLayers() {
+        for word in beltedWordLayers {
+            for ch in word.chars {
+                ch.charRoot.removeAllAnimations()
+                ch.dimCharLayer.removeAllAnimations()
+                ch.litCharLayer.removeAllAnimations()
+                ch.litMaskLayer.removeAllAnimations()
+                ch.glowLayer?.removeAllAnimations()
+                ch.glowMaskLayer?.removeAllAnimations()
+            }
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for word in beltedWordLayers {
+            for ch in word.chars {
+                ch.charRoot.removeFromSuperlayer()
+            }
+        }
+        beltedWordLayers.removeAll(keepingCapacity: false)
+        hasBuiltBeltedLayers = false
+        CATransaction.commit()
+    }
+
+    private func makeSweepMaskLayer(
+        width: CGFloat,
+        height: CGFloat,
+        halfFeather: CGFloat
+    ) -> (mask: CALayer, centerOffset: CGFloat) {
+        let featherW = halfFeather * 2
+        let solidW = width + featherW + 12
+        let gradientColors: [CGColor] = [1.0, 0.86, 0.5, 0.14, 0.0].map { CGColor(gray: 0, alpha: $0) }
+        let gradientLocations: [NSNumber] = [0.0, 0.25, 0.5, 0.75, 1.0]
+
+        let mask = CALayer()
+        mask.anchorPoint = .zero
+        mask.bounds = CGRect(x: 0, y: 0, width: solidW + featherW, height: height)
+
+        let solidSub = CALayer()
+        solidSub.frame = CGRect(x: 0, y: 0, width: solidW, height: height)
+        solidSub.backgroundColor = CGColor(gray: 0, alpha: 1.0)
+        mask.addSublayer(solidSub)
+
+        let featherSub = CAGradientLayer()
+        featherSub.frame = CGRect(x: solidW, y: 0, width: featherW, height: height)
+        featherSub.startPoint = CGPoint(x: 0, y: 0.5)
+        featherSub.endPoint = CGPoint(x: 1, y: 0.5)
+        featherSub.colors = gradientColors
+        featherSub.locations = gradientLocations
+        mask.addSublayer(featherSub)
+
+        return (mask, solidW + halfFeather)
+    }
+
+    private func rebuildBeltedWordLayers(scale: CGFloat) {
+        tearDownBeltedLayers()
+        guard !beltedWords.isEmpty else { return }
+        hasBuiltBeltedLayers = true
+
+        let clampedScale = max(1.0, min(3.0, scale))
+        let halfFeather = fontSize * 0.68
+        let targetDimAlpha: Float = Float(isCurrent ? dimOpacity : inactiveOpacity)
+        let targetLitAlpha: Float = isCurrent
+            ? Float(min(1.0, max(0.0, (litOpacity - dimOpacity) / max(0.0001, 1.0 - dimOpacity))))
+            : 0.0
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if let block {
+            beltedContainer.frame = CGRect(x: 0, y: 0, width: contentWidth, height: block.height)
+        }
+
+        beltedWordLayers.reserveCapacity(beltedWords.count)
+        for spec in beltedWords {
+            guard let (wordKey, wordEntry) = LyricWordGlowBitmapCache.wordGlyphImage(
+                for: spec.spans,
+                boundingRect: spec.rect,
+                lyricsRevision: lyricsRevision,
+                lineID: lineID,
+                isBackground: isBackground,
+                wordIndex: spec.wordIndex,
+                contentWidth: contentWidth,
+                nsFont: nsFont,
+                tracking: tracking,
+                nsColor: nsColor,
+                colorKey: colorKey,
+                scale: clampedScale
+            ) else { continue }
+
+            let slices = Self.computeCharSlices(
+                for: spec.spans,
+                wordRect: spec.rect,
+                wordLogicalWidth: wordEntry.logicalSize.width,
+                glyphPad: wordEntry.pad,
+                nsFont: nsFont,
+                tracking: tracking,
+                scale: wordEntry.scale
+            )
+
+            var builtChars: [BeltedCharLayer] = []
+            builtChars.reserveCapacity(slices.count)
+            let wordLogicalW = max(1, wordEntry.logicalSize.width)
+            let wordLogicalH = max(1, wordEntry.logicalSize.height)
+
+            for slice in slices {
+                let contentsRect = CGRect(
+                    x: slice.sliceMinXInBitmap / wordLogicalW,
+                    y: 0,
+                    width: slice.sliceWidth / wordLogicalW,
+                    height: 1
+                )
+
+                // Anchor near the baseline center so wave scale swells upward cleanly off the baseline.
+                let anchorY: CGFloat = 0.65
+                let charRoot = CALayer()
+                charRoot.isGeometryFlipped = true
+                charRoot.masksToBounds = false
+                charRoot.anchorPoint = CGPoint(x: 0.5, y: anchorY)
+                charRoot.bounds = CGRect(x: 0, y: 0, width: slice.sliceWidth, height: wordLogicalH)
+                let rootOriginX = slice.globalMinX
+                let rootOriginY = spec.rect.minY - wordEntry.pad
+                charRoot.position = CGPoint(
+                    x: rootOriginX + slice.sliceWidth * 0.5,
+                    y: rootOriginY + wordLogicalH * anchorY
+                )
+
+                var glowLayer: CALayer?
+                var glowMask: CALayer?
+                var glowMaskCenterOffset: CGFloat = 0
+                var glowPad: CGFloat = 0
+
+                if inkIsLight,
+                   let charGlow = LyricWordGlowBitmapCache.charGlowImage(
+                    from: wordEntry,
+                    wordKey: wordKey,
+                    charIndex: slice.charIndex,
+                    sliceMinX: slice.sliceMinXInBitmap,
+                    sliceWidth: slice.sliceWidth,
+                    fontSize: fontSize
+                   ) {
+                    let gLayer = CALayer()
+                    gLayer.contents = charGlow.image
+                    gLayer.contentsScale = charGlow.scale
+                    gLayer.frame = CGRect(
+                        x: -charGlow.pad,
+                        y: -charGlow.pad,
+                        width: charGlow.logicalSize.width,
+                        height: charGlow.logicalSize.height
+                    )
+                    gLayer.opacity = 0
+                    gLayer.isHidden = !isCurrent
+                    gLayer.allowsEdgeAntialiasing = true
+
+                    let gHalfFeather = max(halfFeather, charGlow.pad * 0.55)
+                    let (gMask, gCenterOffset) = makeSweepMaskLayer(
+                        width: max(charGlow.logicalSize.width, wordLogicalW + charGlow.pad * 2) + 64,
+                        height: charGlow.logicalSize.height,
+                        halfFeather: gHalfFeather
+                    )
+                    gMask.position = CGPoint(x: -gHalfFeather - 2 - gCenterOffset, y: 0)
+                    gLayer.mask = gMask
+                    charRoot.addSublayer(gLayer)
+
+                    glowLayer = gLayer
+                    glowMask = gMask
+                    glowMaskCenterOffset = gCenterOffset
+                    glowPad = charGlow.pad
+                }
+
+                let dimChar = CALayer()
+                dimChar.contents = wordEntry.image
+                dimChar.contentsScale = wordEntry.scale
+                dimChar.contentsRect = contentsRect
+                dimChar.frame = CGRect(x: 0, y: 0, width: slice.sliceWidth, height: wordLogicalH)
+                dimChar.opacity = targetDimAlpha
+                charRoot.addSublayer(dimChar)
+
+                let litChar = CALayer()
+                litChar.contents = wordEntry.image
+                litChar.contentsScale = wordEntry.scale
+                litChar.contentsRect = contentsRect
+                litChar.frame = CGRect(x: 0, y: 0, width: slice.sliceWidth, height: wordLogicalH)
+                litChar.opacity = targetLitAlpha
+                litChar.isHidden = !isCurrent
+
+                let (lMask, lCenterOffset) = makeSweepMaskLayer(
+                    width: max(slice.sliceWidth, wordLogicalW) + 64,
+                    height: wordLogicalH,
+                    halfFeather: halfFeather
+                )
+                lMask.position = CGPoint(x: -halfFeather - 2 - lCenterOffset, y: 0)
+                litChar.mask = lMask
+                charRoot.addSublayer(litChar)
+
+                beltedContainer.addSublayer(charRoot)
+                builtChars.append(BeltedCharLayer(
+                    slice: slice,
+                    charRoot: charRoot,
+                    dimCharLayer: dimChar,
+                    litCharLayer: litChar,
+                    litMaskLayer: lMask,
+                    litMaskCenterOffset: lCenterOffset,
+                    glowLayer: glowLayer,
+                    glowMaskLayer: glowMask,
+                    glowMaskCenterOffset: glowMaskCenterOffset,
+                    glowPad: glowPad
+                ))
+            }
+
+            beltedWordLayers.append(BeltedWordLayer(
+                spec: spec,
+                halfFeather: halfFeather,
+                chars: builtChars
+            ))
+        }
+        CATransaction.commit()
+    }
+
     private func ensurePhraseLayersBuilt(for block: PlacedBlock) {
         guard !hasBuiltPhraseLayers, let entry = currentEntry else { return }
         hasBuiltPhraseLayers = true
 
         let pad = LyricGlyphBitmapCache.imagePad
         let halfFeather = fontSize * 0.68
-        let featherW = halfFeather * 2
-        let gradientColors: [CGColor] = [1.0, 0.86, 0.5, 0.14, 0.0].map { CGColor(gray: 0, alpha: $0) }
-        let gradientLocations: [NSNumber] = [0.0, 0.25, 0.5, 0.75, 1.0]
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -1031,25 +1624,11 @@ private final class WordSyncedBlockNSView: NSView {
             )
             clipLayer.addSublayer(imgLayer)
 
-            let solidW = clipRect.width + featherW + 12
-            let maskLayer = CALayer()
-            maskLayer.anchorPoint = .zero
-            maskLayer.bounds = CGRect(x: 0, y: 0, width: solidW + featherW, height: clipRect.height)
-
-            let solidSub = CALayer()
-            solidSub.frame = CGRect(x: 0, y: 0, width: solidW, height: clipRect.height)
-            solidSub.backgroundColor = CGColor(gray: 0, alpha: 1.0)
-            maskLayer.addSublayer(solidSub)
-
-            let featherSub = CAGradientLayer()
-            featherSub.frame = CGRect(x: solidW, y: 0, width: featherW, height: clipRect.height)
-            featherSub.startPoint = CGPoint(x: 0, y: 0.5)
-            featherSub.endPoint = CGPoint(x: 1, y: 0.5)
-            featherSub.colors = gradientColors
-            featherSub.locations = gradientLocations
-            maskLayer.addSublayer(featherSub)
-
-            let maskCenterOffset = solidW + halfFeather
+            let (maskLayer, maskCenterOffset) = makeSweepMaskLayer(
+                width: clipRect.width,
+                height: clipRect.height,
+                halfFeather: halfFeather
+            )
             maskLayer.position = CGPoint(
                 x: ((phrase.minX - halfFeather - 2) - clipRect.minX) - maskCenterOffset,
                 y: 0
@@ -1088,7 +1667,258 @@ private final class WordSyncedBlockNSView: NSView {
         CATransaction.commit()
     }
 
-    // MARK: - GPU Keyframe Sweep & Opacity Animations
+    private static func extractBeltedWords(
+        from block: PlacedBlock,
+        config: LyricWordWaveConfig
+    ) -> [BeltedWordSpec] {
+        guard config.enabled, !block.spans.isEmpty else { return [] }
+        let minDur = max(0.35, config.minDuration)
+        var out: [BeltedWordSpec] = []
+        var group: [(index: Int, span: PlacedSpan)] = []
+
+        func flush() {
+            guard let first = group.first?.span, let last = group.last?.span else { return }
+            let start = first.span.start
+            let end = max(last.span.end, start)
+            let dur = end - start
+            if dur >= minDur {
+                let letterCount = group.reduce(0) { acc, pair in
+                    acc + pair.span.span.text.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }.count
+                }
+                if letterCount >= 2 {
+                    var rect = CGRect(x: first.x, y: first.y, width: first.width, height: first.height)
+                    for pair in group.dropFirst() {
+                        let sp = pair.span
+                        rect = rect.union(CGRect(x: sp.x, y: sp.y, width: sp.width, height: sp.height))
+                    }
+                    // Smooth progressive growth as words get longer (0.22 at minDur -> 1.00 at minDur + 2.0s).
+                    let rawT = min(1.0, max(0.0, (dur - minDur) / 2.0))
+                    let growth = 0.22 + 0.78 * pow(rawT, 0.78)
+                    out.append(BeltedWordSpec(
+                        wordIndex: out.count,
+                        spanIndices: group.map(\.index),
+                        spans: group.map(\.span),
+                        rect: rect,
+                        start: start,
+                        end: end,
+                        durationGrowth: growth
+                    ))
+                }
+            }
+            group.removeAll(keepingCapacity: true)
+        }
+
+        for (idx, sp) in block.spans.enumerated() {
+            if let prev = group.last?.span {
+                let sameRow = abs(sp.y - prev.y) < 0.5
+                let joinsWord = !prev.span.trailingSpace && (sp.span.start - prev.span.end <= 0.22)
+                if sameRow && joinsWord {
+                    group.append((idx, sp))
+                } else {
+                    flush()
+                    group.append((idx, sp))
+                }
+            } else {
+                group.append((idx, sp))
+            }
+        }
+        flush()
+        return out
+    }
+
+    private static func computeCharSlices(
+        for spans: [PlacedSpan],
+        wordRect: CGRect,
+        wordLogicalWidth: CGFloat,
+        glyphPad: CGFloat,
+        nsFont: NSFont,
+        tracking: CGFloat,
+        scale: CGFloat
+    ) -> [BeltedCharSlice] {
+        struct RawCluster {
+            var x0: CGFloat   // in wordBitmap coords (including glyphPad)
+            var x1: CGFloat
+            var start: Double
+            var end: Double
+        }
+
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: nsFont,
+            .kern: tracking
+        ]
+        var clusters: [RawCluster] = []
+
+        func snapPx(_ v: CGFloat) -> CGFloat {
+            (v * scale).rounded() / scale
+        }
+
+        for sp in spans {
+            let text = sp.span.text
+            let nsStr = text as NSString
+            let len = nsStr.length
+            guard len > 0 else { continue }
+            let ctLine = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attrs))
+            let totalAdvance = max(0.01, CGFloat(CTLineGetTypographicBounds(ctLine, nil, nil, nil)))
+            let spOriginInBitmap = (sp.x - wordRect.minX) + glyphPad
+            let spDur = max(0.001, sp.span.end - sp.span.start)
+
+            var idx = 0
+            while idx < len {
+                let range = nsStr.rangeOfComposedCharacterSequence(at: idx)
+                let nextIdx = range.location + range.length
+                let r0 = CGFloat(CTLineGetOffsetForStringIndex(ctLine, range.location, nil))
+                let r1 = CGFloat(CTLineGetOffsetForStringIndex(ctLine, nextIdx, nil))
+                let bx0 = spOriginInBitmap + r0
+                let bx1 = spOriginInBitmap + r1
+                let u0 = Double(min(1, max(0, r0 / totalAdvance)))
+                let u1 = Double(min(1, max(0, r1 / totalAdvance)))
+                let cStart = sp.span.start + spDur * u0
+                let cEnd = max(cStart, sp.span.start + spDur * u1)
+
+                if bx1 - bx0 < 0.75, !clusters.isEmpty {
+                    clusters[clusters.count - 1].x1 = max(clusters[clusters.count - 1].x1, bx1)
+                    clusters[clusters.count - 1].end = max(clusters[clusters.count - 1].end, cEnd)
+                } else {
+                    clusters.append(RawCluster(x0: bx0, x1: max(bx0 + 1, bx1), start: cStart, end: cEnd))
+                }
+                idx = nextIdx
+            }
+        }
+
+        guard !clusters.isEmpty else {
+            let wStart = spans.first?.span.start ?? 0
+            let wEnd = spans.last?.span.end ?? wStart
+            return [BeltedCharSlice(
+                charIndex: 0,
+                sliceMinXInBitmap: 0,
+                sliceWidth: wordLogicalWidth,
+                globalMinX: wordRect.minX - glyphPad,
+                charStart: wStart,
+                charEnd: wEnd,
+                normCenter: 0.5
+            )]
+        }
+
+        // Snap shared boundaries cleanly onto the Retina pixel grid so resting slices have zero seams,
+        // and include full left/right glyph overhang padding on the outer characters.
+        var edges: [CGFloat] = [0]
+        if clusters.count > 1 {
+            for i in 0..<(clusters.count - 1) {
+                let mid = (clusters[i].x1 + clusters[i + 1].x0) * 0.5
+                let snapped = max(edges.last! + (1.0 / scale), min(wordLogicalWidth - (1.0 / scale), snapPx(mid)))
+                edges.append(snapped)
+            }
+        }
+        edges.append(wordLogicalWidth)
+
+        let count = clusters.count
+        var out: [BeltedCharSlice] = []
+        out.reserveCapacity(count)
+        for i in 0..<count {
+            let left = edges[i]
+            let right = max(left + (1.0 / scale), edges[i + 1])
+            let width = right - left
+            let normCenter = count > 1 ? (Double(i) / Double(count - 1)) : 0.5
+            out.append(BeltedCharSlice(
+                charIndex: i,
+                sliceMinXInBitmap: left,
+                sliceWidth: width,
+                globalMinX: (wordRect.minX - glyphPad) + left,
+                charStart: clusters[i].start,
+                charEnd: clusters[i].end,
+                normCenter: normCenter
+            ))
+        }
+        return out
+    }
+
+    // MARK: - GPU Keyframe Sweep, Per-Letter Wave & Duration-Growing Glow
+
+    /// C2-continuous quintic smootherstep (zero-jerk start and stop for 120 Hz ProMotion silkiness).
+    private static func smootherstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
+        let denom = max(0.0001, edge1 - edge0)
+        let t = min(1.0, max(0.0, (x - edge0) / denom))
+        return t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+    }
+
+    private func evaluateCharWave(
+        at t: Double,
+        word: BeltedWordSpec,
+        slice: BeltedCharSlice
+    ) -> (dy: CGFloat, scale: CGFloat, glowAlpha: Float) {
+        let dur = max(0.05, word.end - word.start)
+        // Gentle cohesive wave propagation across the word (capped so long words flow like one ribbon
+        // instead of breaking apart into separate steps between adjacent characters).
+        let maxLag = min(0.32, dur * 0.42)
+        let charLag = slice.normCenter * maxLag
+        let enterStart = (word.start + charLag) - 0.16
+        let enterEnd = (word.start + charLag) + min(0.46, max(0.26, dur * 0.42))
+        let exitLag = slice.normCenter * min(0.14, maxLag * 0.45)
+        let exitStart = (word.end - 0.08) + exitLag
+        let exitEnd = (word.end + 0.52) + exitLag
+
+        if t <= enterStart || t >= exitEnd {
+            return (0, 1.0, 0)
+        }
+
+        let eIn = Self.smootherstep(enterStart, enterEnd, t)
+        let eOut = 1.0 - Self.smootherstep(exitStart, exitEnd, t)
+        let env = eIn * eOut
+
+        // Progressive crescendo as the note is held longer: starts soft (~0.32x) and blooms
+        // smoothly to 1.0x as the sustained lyric deepens.
+        let holdProgress = min(1.0, max(0.0, (t - word.start) / dur))
+        let holdCurve = Self.smootherstep(0.0, 1.0, holdProgress)
+        let holdBuild = 0.32 + 0.68 * holdCurve
+
+        // Slow, weightless Apple Music flowing wave (gentle ~65° arch across the whole word so
+        // adjacent letters stay visually connected like silk floating on water).
+        let phase = (t - word.start) * 2.35 - slice.normCenter * 1.15
+        let waveFlow = 0.84 + 0.16 * sin(phase)
+        let scaleFlow = 0.88 + 0.12 * sin(phase)
+
+        let growth = word.durationGrowth
+        let liftAmp = Double(wordWaveConfig.waveHeight) * growth
+        let scaleAmp = Double(wordWaveConfig.waveScale) * growth
+        let glowAmp = wordWaveConfig.glowIntensity * 0.88 * growth
+
+        let dy = -CGFloat(liftAmp * env * holdBuild * waveFlow)
+        let sc = CGFloat(1.0 + scaleAmp * env * holdBuild * scaleFlow)
+        let glow = Float(min(0.92, max(0.0, glowAmp * env * holdBuild)))
+        return (dy, sc, glow)
+    }
+
+    private func wordGlobalWaveX(for spec: BeltedWordSpec, at now: Double, halfFeather: CGFloat) -> CGFloat {
+        let lead = 0.05
+        let tail = 0.09
+        if now <= spec.start - lead { return spec.rect.minX - halfFeather - 2 }
+        if now < spec.start {
+            let u = (now - (spec.start - lead)) / lead
+            return (spec.rect.minX - halfFeather) + halfFeather * CGFloat(u)
+        }
+        if now >= spec.end + tail { return spec.rect.maxX + 4 + halfFeather }
+        if now > spec.end {
+            let u = (now - spec.end) / tail
+            return spec.rect.maxX + (4 + halfFeather) * CGFloat(u)
+        }
+        for i in 0..<spec.spans.count {
+            let sp = spec.spans[i]
+            if now <= sp.span.start {
+                if i == 0 { return spec.rect.minX }
+                let prev = spec.spans[i - 1]
+                let prevEndX = prev.x + prev.width
+                let gap = max(0.001, sp.span.start - prev.span.end)
+                let u = min(1, max(0, (now - prev.span.end) / gap))
+                return prevEndX + (sp.x - prevEndX) * CGFloat(u)
+            }
+            if now <= sp.span.end {
+                let dur = max(0.001, sp.span.end - sp.span.start)
+                let u = min(1, max(0, (now - sp.span.start) / dur))
+                return sp.x + sp.width * CGFloat(u)
+            }
+        }
+        return spec.rect.maxX
+    }
 
     private func syncSweepAnimations(for block: PlacedBlock) {
         guard let song, hasBuiltPhraseLayers else { return }
@@ -1131,7 +1961,214 @@ private final class WordSyncedBlockNSView: NSView {
             anim.isRemovedOnCompletion = false
             mask.add(anim, forKey: "wordSweep")
         }
+
+        // Sync GPU-only per-letter traveling wave + sweep-masked duration-growing glow (0% CPU).
+        let showGlow = inkIsLight && wordWaveConfig.glowIntensity > 0.005
+        let showWaveMotion = !LyricsMotion.isReduced && (wordWaveConfig.waveHeight > 0.05 || wordWaveConfig.waveScale > 0.001)
+        let nowMediaTime = CACurrentMediaTime()
+
+        for word in beltedWordLayers {
+            let spec = word.spec
+            let halfFeather = word.halfFeather
+            let sweepT0 = spec.start - 0.05
+            let sweepT1 = spec.end + 0.09
+            let sweepDur = max(0.01, sweepT1 - sweepT0)
+            let sweepLocalT = songNow - sweepT0
+
+            let waveT0 = spec.start - 0.18
+            let waveT1 = spec.end + 0.68
+            let waveDur = max(0.05, waveT1 - waveT0)
+            let waveLocalT = songNow - waveT0
+
+            // Build shared span-by-span sweep checkpoints in global X once per belted word.
+            var globalSweepPts: [(Double, CGFloat)] = [
+                (sweepT0, spec.rect.minX - halfFeather - 2),
+                (spec.start, spec.rect.minX),
+            ]
+            for sp in spec.spans {
+                globalSweepPts.append((sp.span.start, sp.x))
+                globalSweepPts.append((sp.span.end, sp.x + sp.width))
+            }
+            globalSweepPts.append((spec.end, spec.rect.maxX))
+            globalSweepPts.append((sweepT1, spec.rect.maxX + 4 + halfFeather))
+
+            for ch in word.chars {
+                ch.litMaskLayer.removeAnimation(forKey: "charLitSweep")
+                ch.glowMaskLayer?.removeAnimation(forKey: "charGlowSweep")
+                ch.glowLayer?.removeAnimation(forKey: "charGlowOpacity")
+                ch.charRoot.removeAnimation(forKey: "charWaveY")
+                ch.charRoot.removeAnimation(forKey: "charWaveScale")
+                ch.charRoot.removeAnimation(forKey: "charSettleY")
+                ch.charRoot.removeAnimation(forKey: "charSettleScale")
+
+                // 1. Character karaoke lit sweep (1:1 identical wave-front & exact speed to surrounding phraseLayers;
+                //    `solidW` exceeds full word width + 64pt so earlier letters can NEVER fall off the back edge!)
+                if !shouldAnimate || sweepLocalT >= sweepDur {
+                    let gx = wordGlobalWaveX(for: spec, at: songNow, halfFeather: halfFeather)
+                    ch.litMaskLayer.position = CGPoint(x: (gx - ch.slice.globalMinX) - ch.litMaskCenterOffset, y: 0)
+                } else {
+                    let (kTimes, kVals) = Self.normalizedMaskKeyframes(
+                        points: globalSweepPts,
+                        t0: sweepT0,
+                        duration: sweepDur,
+                        localOriginX: ch.slice.globalMinX,
+                        centerOffset: ch.litMaskCenterOffset
+                    )
+                    ch.litMaskLayer.position = CGPoint(x: kVals.last ?? 0, y: 0)
+                    let layerNow = ch.litMaskLayer.convertTime(nowMediaTime, from: nil)
+                    let sweepAnim = CAKeyframeAnimation(keyPath: "position.x")
+                    sweepAnim.values = kVals
+                    sweepAnim.keyTimes = kTimes
+                    sweepAnim.calculationMode = .linear
+                    sweepAnim.duration = sweepDur / rate
+                    sweepAnim.beginTime = layerNow - (sweepLocalT / rate)
+                    sweepAnim.fillMode = .both
+                    sweepAnim.isRemovedOnCompletion = false
+                    ch.litMaskLayer.add(sweepAnim, forKey: "charLitSweep")
+                }
+
+                // 2. Character glow sweep mask + duration-growing opacity + silky traveling wave lift & scale
+                let staticSample = evaluateCharWave(at: songNow, word: spec, slice: ch.slice)
+                if let gLayer = ch.glowLayer, let gMask = ch.glowMaskLayer {
+                    gLayer.isHidden = !showGlow
+                    if showGlow {
+                        if !shouldAnimate || sweepLocalT >= sweepDur {
+                            let gx = wordGlobalWaveX(for: spec, at: songNow, halfFeather: halfFeather)
+                            gMask.position = CGPoint(x: ((gx - ch.slice.globalMinX) + ch.glowPad) - ch.glowMaskCenterOffset, y: 0)
+                        } else {
+                            let (gTimes, gVals) = Self.normalizedMaskKeyframes(
+                                points: globalSweepPts,
+                                t0: sweepT0,
+                                duration: sweepDur,
+                                localOriginX: ch.slice.globalMinX - ch.glowPad,
+                                centerOffset: ch.glowMaskCenterOffset
+                            )
+                            gMask.position = CGPoint(x: gVals.last ?? 0, y: 0)
+                            let gMaskNow = gMask.convertTime(nowMediaTime, from: nil)
+                            let gSweepAnim = CAKeyframeAnimation(keyPath: "position.x")
+                            gSweepAnim.values = gVals
+                            gSweepAnim.keyTimes = gTimes
+                            gSweepAnim.calculationMode = .linear
+                            gSweepAnim.duration = sweepDur / rate
+                            gSweepAnim.beginTime = gMaskNow - (sweepLocalT / rate)
+                            gSweepAnim.fillMode = .both
+                            gSweepAnim.isRemovedOnCompletion = false
+                            gMask.add(gSweepAnim, forKey: "charGlowSweep")
+                        }
+                    }
+                }
+
+                if !shouldAnimate || waveLocalT >= waveDur {
+                    let dy = showWaveMotion ? staticSample.dy : 0
+                    let sc = showWaveMotion ? staticSample.scale : 1.0
+                    var xf = CATransform3DMakeTranslation(0, dy, 0)
+                    xf = CATransform3DScale(xf, sc, sc, 1.0)
+                    ch.charRoot.transform = xf
+                    ch.glowLayer?.opacity = showGlow ? staticSample.glowAlpha : 0
+                } else {
+                    // Dense 30-sample/s GPU curve over C2-continuous quintic motion -> buttery 120 Hz silk.
+                    let sampleCount = min(72, max(28, Int((waveDur * 30).rounded())))
+                    var wTimes: [NSNumber] = []
+                    var dyVals: [CGFloat] = []
+                    var scVals: [CGFloat] = []
+                    var glVals: [Float] = []
+                    wTimes.reserveCapacity(sampleCount + 1)
+                    dyVals.reserveCapacity(sampleCount + 1)
+                    scVals.reserveCapacity(sampleCount + 1)
+                    glVals.reserveCapacity(sampleCount + 1)
+
+                    for step in 0...sampleCount {
+                        let norm = Double(step) / Double(sampleCount)
+                        let sampleT = waveT0 + waveDur * norm
+                        let sample = evaluateCharWave(at: sampleT, word: spec, slice: ch.slice)
+                        wTimes.append(NSNumber(value: norm))
+                        dyVals.append(sample.dy)
+                        scVals.append(sample.scale)
+                        glVals.append(sample.glowAlpha)
+                    }
+
+                    ch.charRoot.transform = CATransform3DIdentity
+                    if showWaveMotion {
+                        let rootNow = ch.charRoot.convertTime(nowMediaTime, from: nil)
+                        if wordWaveConfig.waveHeight > 0.05 {
+                            let yAnim = CAKeyframeAnimation(keyPath: "transform.translation.y")
+                            yAnim.values = dyVals
+                            yAnim.keyTimes = wTimes
+                            yAnim.calculationMode = .linear
+                            yAnim.duration = waveDur / rate
+                            yAnim.beginTime = rootNow - (waveLocalT / rate)
+                            yAnim.fillMode = .both
+                            yAnim.isRemovedOnCompletion = false
+                            ch.charRoot.add(yAnim, forKey: "charWaveY")
+                        }
+                        if wordWaveConfig.waveScale > 0.001 {
+                            let sAnim = CAKeyframeAnimation(keyPath: "transform.scale")
+                            sAnim.values = scVals
+                            sAnim.keyTimes = wTimes
+                            sAnim.calculationMode = .linear
+                            sAnim.duration = waveDur / rate
+                            sAnim.beginTime = rootNow - (waveLocalT / rate)
+                            sAnim.fillMode = .both
+                            sAnim.isRemovedOnCompletion = false
+                            ch.charRoot.add(sAnim, forKey: "charWaveScale")
+                        }
+                    }
+
+                    if let gLayer = ch.glowLayer, showGlow {
+                        gLayer.opacity = 0
+                        let gNow = gLayer.convertTime(nowMediaTime, from: nil)
+                        let opAnim = CAKeyframeAnimation(keyPath: "opacity")
+                        opAnim.values = glVals
+                        opAnim.keyTimes = wTimes
+                        opAnim.calculationMode = .linear
+                        opAnim.duration = waveDur / rate
+                        opAnim.beginTime = gNow - (waveLocalT / rate)
+                        opAnim.fillMode = .both
+                        opAnim.isRemovedOnCompletion = false
+                        gLayer.add(opAnim, forKey: "charGlowOpacity")
+                    } else {
+                        ch.glowLayer?.opacity = 0
+                    }
+                }
+            }
+        }
         CATransaction.commit()
+    }
+
+    private static func normalizedMaskKeyframes(
+        points: [(Double, CGFloat)],
+        t0: Double,
+        duration: Double,
+        localOriginX: CGFloat,
+        centerOffset: CGFloat
+    ) -> ([NSNumber], [CGFloat]) {
+        var times: [NSNumber] = []
+        var vals: [CGFloat] = []
+        times.reserveCapacity(points.count)
+        vals.reserveCapacity(points.count)
+        var lastNorm: Double = -1
+
+        for (rawT, gx) in points {
+            let norm = min(1.0, max(0.0, (rawT - t0) / duration))
+            let px = (gx - localOriginX) - centerOffset
+            if norm < lastNorm { continue }
+            if !times.isEmpty && abs(norm - lastNorm) < 1e-5 {
+                vals[vals.count - 1] = px
+            } else {
+                times.append(NSNumber(value: norm))
+                vals.append(px)
+                lastNorm = norm
+            }
+        }
+        if times.first?.doubleValue != 0.0, let firstVal = vals.first {
+            times.insert(0.0, at: 0)
+            vals.insert(firstVal, at: 0)
+        }
+        if times.last?.doubleValue != 1.0, let lastVal = vals.last {
+            times.append(1.0)
+            vals.append(lastVal)
+        }
+        return (times, vals)
     }
 
     private func buildKeyframes(
@@ -1154,44 +2191,70 @@ private final class WordSyncedBlockNSView: NSView {
         rawPoints.append((phrase.end, phrase.maxX))
         rawPoints.append((t1, phrase.maxX + 4 + halfFeather))
 
-        var times: [NSNumber] = []
-        var values: [CGFloat] = []
-        times.reserveCapacity(rawPoints.count)
-        values.reserveCapacity(rawPoints.count)
-
-        var lastNorm: Double = -1
-        for (rawT, centerX) in rawPoints {
-            let norm = min(1.0, max(0.0, (rawT - t0) / duration))
-            let posX = (centerX - item.clipRect.minX) - item.maskCenterOffset
-            if norm < lastNorm { continue }
-            if !times.isEmpty && abs(norm - lastNorm) < 1e-5 {
-                // Keep the latest X at identical timestamps so keyTimes remain strictly ascending.
-                values[values.count - 1] = posX
-            } else {
-                times.append(NSNumber(value: norm))
-                values.append(posX)
-                lastNorm = norm
-            }
-        }
-
-        if times.first?.doubleValue != 0.0, let firstVal = values.first {
-            times.insert(0.0, at: 0)
-            values.insert(firstVal, at: 0)
-        }
-        if times.last?.doubleValue != 1.0, let lastVal = values.last {
-            times.append(1.0)
-            values.append(lastVal)
-        }
-        return (times, values)
+        return Self.normalizedMaskKeyframes(
+            points: rawPoints,
+            t0: t0,
+            duration: duration,
+            localOriginX: item.clipRect.minX,
+            centerOffset: item.maskCenterOffset
+        )
     }
 
     private func freezeMasksAtPresentation() {
+        let settleDur: CFTimeInterval = LyricsMotion.isReduced ? 0.12 : 0.30
+        let settleTiming = CAMediaTimingFunction(name: .easeOut)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for item in phraseLayers {
             let liveX = item.maskLayer.presentation()?.position.x ?? item.maskLayer.position.x
             item.maskLayer.removeAnimation(forKey: "wordSweep")
             item.maskLayer.position = CGPoint(x: liveX, y: 0)
+        }
+        for word in beltedWordLayers {
+            for ch in word.chars {
+                let liveLitX = ch.litMaskLayer.presentation()?.position.x ?? ch.litMaskLayer.position.x
+                ch.litMaskLayer.removeAnimation(forKey: "charLitSweep")
+                ch.litMaskLayer.position = CGPoint(x: liveLitX, y: 0)
+
+                if let gLayer = ch.glowLayer, let gMask = ch.glowMaskLayer {
+                    let liveAlpha = gLayer.presentation()?.opacity ?? gLayer.opacity
+                    let liveGX = gMask.presentation()?.position.x ?? gMask.position.x
+                    gLayer.removeAnimation(forKey: "charGlowOpacity")
+                    gMask.removeAnimation(forKey: "charGlowSweep")
+                    gMask.position = CGPoint(x: liveGX, y: 0)
+                    gLayer.opacity = 0
+                    if liveAlpha > 0.005 {
+                        let fade = CABasicAnimation(keyPath: "opacity")
+                        fade.fromValue = liveAlpha
+                        fade.toValue = Float(0)
+                        fade.duration = settleDur
+                        fade.timingFunction = settleTiming
+                        gLayer.add(fade, forKey: "charGlowOpacity")
+                    }
+                }
+
+                let liveY = (ch.charRoot.presentation()?.value(forKeyPath: "transform.translation.y") as? CGFloat) ?? 0
+                let liveSc = (ch.charRoot.presentation()?.value(forKeyPath: "transform.scale") as? CGFloat) ?? 1.0
+                ch.charRoot.removeAnimation(forKey: "charWaveY")
+                ch.charRoot.removeAnimation(forKey: "charWaveScale")
+                ch.charRoot.transform = CATransform3DIdentity
+                if abs(liveY) > 0.05 {
+                    let settleY = CABasicAnimation(keyPath: "transform.translation.y")
+                    settleY.fromValue = liveY
+                    settleY.toValue = CGFloat(0)
+                    settleY.duration = settleDur
+                    settleY.timingFunction = settleTiming
+                    ch.charRoot.add(settleY, forKey: "charSettleY")
+                }
+                if abs(liveSc - 1.0) > 0.002 {
+                    let settleS = CABasicAnimation(keyPath: "transform.scale")
+                    settleS.fromValue = liveSc
+                    settleS.toValue = CGFloat(1.0)
+                    settleS.duration = settleDur
+                    settleS.timingFunction = settleTiming
+                    ch.charRoot.add(settleS, forKey: "charSettleScale")
+                }
+            }
         }
         CATransaction.commit()
     }
@@ -1200,6 +2263,22 @@ private final class WordSyncedBlockNSView: NSView {
         for item in phraseLayers {
             item.maskLayer.removeAnimation(forKey: "wordSweep")
         }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for word in beltedWordLayers {
+            for ch in word.chars {
+                ch.litMaskLayer.removeAnimation(forKey: "charLitSweep")
+                ch.glowMaskLayer?.removeAnimation(forKey: "charGlowSweep")
+                ch.glowLayer?.removeAnimation(forKey: "charGlowOpacity")
+                ch.glowLayer?.opacity = 0
+                ch.charRoot.removeAnimation(forKey: "charWaveY")
+                ch.charRoot.removeAnimation(forKey: "charWaveScale")
+                ch.charRoot.removeAnimation(forKey: "charSettleY")
+                ch.charRoot.removeAnimation(forKey: "charSettleScale")
+                ch.charRoot.transform = CATransform3DIdentity
+            }
+        }
+        CATransaction.commit()
     }
 
     private func applyOpacityTransition(
@@ -1222,6 +2301,18 @@ private final class WordSyncedBlockNSView: NSView {
             if hideLitOnComplete {
                 litContainer.isHidden = true
             }
+            for word in beltedWordLayers {
+                for ch in word.chars {
+                    ch.dimCharLayer.removeAnimation(forKey: "opacityFade")
+                    ch.litCharLayer.removeAnimation(forKey: "opacityFade")
+                    ch.dimCharLayer.opacity = dimTarget
+                    ch.litCharLayer.opacity = litTarget
+                    if hideLitOnComplete {
+                        ch.litCharLayer.isHidden = true
+                        ch.glowLayer?.isHidden = true
+                    }
+                }
+            }
             CATransaction.commit()
             return
         }
@@ -1235,6 +2326,14 @@ private final class WordSyncedBlockNSView: NSView {
         litContainer.removeAnimation(forKey: "opacityFade")
         dimLayer.opacity = dimTarget
         litContainer.opacity = litTarget
+        for word in beltedWordLayers {
+            for ch in word.chars {
+                ch.dimCharLayer.removeAnimation(forKey: "opacityFade")
+                ch.litCharLayer.removeAnimation(forKey: "opacityFade")
+                ch.dimCharLayer.opacity = dimTarget
+                ch.litCharLayer.opacity = litTarget
+            }
+        }
         CATransaction.commit()
 
         let timing = CAMediaTimingFunction(name: .easeOut)
@@ -1245,6 +2344,11 @@ private final class WordSyncedBlockNSView: NSView {
             anim.duration = duration
             anim.timingFunction = timing
             dimLayer.add(anim, forKey: "opacityFade")
+            for word in beltedWordLayers {
+                for ch in word.chars {
+                    ch.dimCharLayer.add(anim, forKey: "opacityFade")
+                }
+            }
         }
 
         if abs(currentLit - litTarget) > 0.002 {
@@ -1255,6 +2359,12 @@ private final class WordSyncedBlockNSView: NSView {
                     CATransaction.begin()
                     CATransaction.setDisableActions(true)
                     self.litContainer.isHidden = true
+                    for word in self.beltedWordLayers {
+                        for ch in word.chars {
+                            ch.litCharLayer.isHidden = true
+                            ch.glowLayer?.isHidden = true
+                        }
+                    }
                     CATransaction.commit()
                 }
             }
@@ -1264,12 +2374,312 @@ private final class WordSyncedBlockNSView: NSView {
             anim.duration = duration
             anim.timingFunction = timing
             litContainer.add(anim, forKey: "opacityFade")
+            for word in beltedWordLayers {
+                for ch in word.chars {
+                    ch.litCharLayer.add(anim, forKey: "opacityFade")
+                }
+            }
             CATransaction.commit()
         } else if hideLitOnComplete {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             litContainer.isHidden = true
+            for word in beltedWordLayers {
+                for ch in word.chars {
+                    ch.litCharLayer.isHidden = true
+                    ch.glowLayer?.isHidden = true
+                }
+            }
             CATransaction.commit()
         }
+    }
+}
+
+// MARK: - Pure-GPU Apple Music 3-Dot Instrumental Progress Indicator
+
+/// Apple Music-style 3-dot instrumental interlude indicator (`• • •`) driven 100% on the GPU
+/// via CoreAnimation (`CAKeyframeAnimation` sequential color fill + synchronized 3-dot breathing pulse).
+private struct InstrumentalProgressDotsView: View {
+    let song: LyricsPlaybackModel
+    let interlude: InstrumentalInterlude
+    let config: InstrumentalDotsConfig
+    let inkBase: Color?
+    let isOpen: Bool
+
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.self) private var env
+
+    var body: some View {
+        let baseColor: Color = inkBase ?? (scheme == .dark ? .white : .black)
+        let resolved = baseColor.resolve(in: env)
+        let cgColor = resolved.cgColor
+        let syncToken = song.seekRevision &* 31 &+ song.clockRevision
+        let maxScale = 1.0 + CGFloat(config.pulseIntensity)
+        let totalW = (config.dot1Size + config.dot2Size + config.dot3Size) + config.spacing * 2 + config.maxDotSize * CGFloat(config.pulseIntensity)
+        let totalH = max(8, config.maxDotSize * maxScale)
+
+        InstrumentalProgressDotsRepresentable(
+            song: song,
+            interlude: interlude,
+            config: config,
+            cgColor: cgColor,
+            isOpen: isOpen,
+            isPlaying: song.isPlaying,
+            playbackRate: song.playbackRate,
+            syncToken: syncToken
+        )
+        .frame(width: totalW, height: totalH)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Instrumental break")
+    }
+}
+
+private struct InstrumentalProgressDotsRepresentable: NSViewRepresentable {
+    let song: LyricsPlaybackModel
+    let interlude: InstrumentalInterlude
+    let config: InstrumentalDotsConfig
+    let cgColor: CGColor
+    let isOpen: Bool
+    let isPlaying: Bool
+    let playbackRate: Double
+    let syncToken: Int
+
+    func makeNSView(context: Context) -> InstrumentalProgressDotsNSView {
+        let view = InstrumentalProgressDotsNSView(frame: .zero)
+        apply(to: view)
+        return view
+    }
+
+    func updateNSView(_ nsView: InstrumentalProgressDotsNSView, context: Context) {
+        apply(to: nsView)
+    }
+
+    static func dismantleNSView(_ nsView: InstrumentalProgressDotsNSView, coordinator: ()) {
+        nsView.removeAnimations()
+    }
+
+    private func apply(to view: InstrumentalProgressDotsNSView) {
+        view.configure(
+            song: song,
+            interlude: interlude,
+            config: config,
+            cgColor: cgColor,
+            isOpen: isOpen,
+            isPlaying: isPlaying,
+            playbackRate: playbackRate,
+            syncToken: syncToken
+        )
+    }
+}
+
+private final class InstrumentalProgressDotsNSView: NSView {
+    private let groupLayer = CALayer()
+    private let dotLayers: [CALayer] = (0..<3).map { _ in CALayer() }
+    private weak var song: LyricsPlaybackModel?
+    private var interlude: InstrumentalInterlude?
+    private var config = InstrumentalDotsConfig()
+    private var isOpen = false
+    private var isPlaying = false
+    private var playbackRate: Double = 1.0
+    private var syncToken = 0
+    private var hasConfigured = false
+
+    override var isFlipped: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .never
+        ensureLayers()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    private func ensureLayers() {
+        wantsLayer = true
+        guard let root = layer else { return }
+        root.isGeometryFlipped = true
+        root.masksToBounds = false
+        if groupLayer.superlayer !== root {
+            groupLayer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+            groupLayer.isGeometryFlipped = true
+            groupLayer.masksToBounds = false
+            root.addSublayer(groupLayer)
+        }
+        for dot in dotLayers where dot.superlayer !== groupLayer {
+            dot.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+            dot.allowsEdgeAntialiasing = true
+            groupLayer.addSublayer(dot)
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        layoutDots()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        ensureLayers()
+        if window == nil {
+            removeAnimations()
+        } else {
+            layoutDots()
+            syncAnimations()
+        }
+    }
+
+    func configure(
+        song: LyricsPlaybackModel,
+        interlude: InstrumentalInterlude,
+        config: InstrumentalDotsConfig,
+        cgColor: CGColor,
+        isOpen: Bool,
+        isPlaying: Bool,
+        playbackRate: Double,
+        syncToken: Int
+    ) {
+        ensureLayers()
+        let pulseChanged = abs(self.config.pulseSpeed - config.pulseSpeed) > 0.001
+            || abs(self.config.pulseIntensity - config.pulseIntensity) > 0.001
+        let geomChanged = abs(self.config.dot1Size - config.dot1Size) > 0.05
+            || abs(self.config.dot2Size - config.dot2Size) > 0.05
+            || abs(self.config.dot3Size - config.dot3Size) > 0.05
+            || abs(self.config.spacing - config.spacing) > 0.05
+        let needsSync = !hasConfigured
+            || self.interlude != interlude
+            || self.isOpen != isOpen
+            || self.isPlaying != isPlaying
+            || abs(self.playbackRate - playbackRate) > 0.001
+            || self.syncToken != syncToken
+            || pulseChanged
+
+        self.song = song
+        self.interlude = interlude
+        self.config = config
+        self.isOpen = isOpen
+        self.isPlaying = isPlaying
+        self.playbackRate = playbackRate
+        self.syncToken = syncToken
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for dot in dotLayers {
+            dot.backgroundColor = cgColor
+        }
+        CATransaction.commit()
+
+        if geomChanged || !hasConfigured {
+            layoutDots()
+        }
+        if needsSync {
+            syncAnimations()
+        }
+        hasConfigured = true
+    }
+
+    func removeAnimations() {
+        groupLayer.removeAnimation(forKey: "groupPulseScale")
+        for dot in dotLayers {
+            dot.removeAnimation(forKey: "dotOpacity")
+        }
+    }
+
+    private func layoutDots() {
+        let sizes = [config.dot1Size, config.dot2Size, config.dot3Size]
+        let totalW = sizes[0] + sizes[1] + sizes[2] + config.spacing * 2
+        let groupH = max(4, config.maxDotSize)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        groupLayer.bounds = CGRect(x: 0, y: 0, width: totalW, height: groupH)
+        groupLayer.position = CGPoint(x: bounds.width * 0.5, y: bounds.height * 0.5)
+        var cursorX: CGFloat = 0
+        let midY = groupH * 0.5
+        for (idx, dot) in dotLayers.enumerated() {
+            let sz = sizes[idx]
+            dot.bounds = CGRect(x: 0, y: 0, width: sz, height: sz)
+            dot.position = CGPoint(x: cursorX + sz * 0.5, y: midY)
+            dot.cornerRadius = sz * 0.5
+            cursorX += sz + config.spacing
+        }
+        CATransaction.commit()
+    }
+
+    private func syncAnimations() {
+        guard let song, let interlude else { return }
+        let nowDate = max(Date.now, song.moment)
+        let songNow = song.position(at: nowDate) + 0.06
+        let rate = max(0.25, playbackRate)
+        let totalDur = max(0.3, interlude.end - interlude.start)
+        let localT = songNow - interlude.start
+        let shouldAnimate = isOpen && isPlaying && !LyricsMotion.isReduced
+
+        let dimAlpha: Float = 0.28
+        let litAlpha: Float = 0.96
+        let intensity = CGFloat(max(0.0, min(0.50, config.pulseIntensity)))
+        let halfPeriod = 0.5 / max(0.2, config.pulseSpeed)
+        let sharedBeginTime = CACurrentMediaTime()
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        groupLayer.removeAnimation(forKey: "groupPulseScale")
+        groupLayer.transform = CATransform3DIdentity
+
+        // Scale all 3 dots together as ONE unified group (not individual dots).
+        if shouldAnimate && localT < totalDur && intensity > 0.001 {
+            let groupNow = groupLayer.convertTime(sharedBeginTime, from: nil)
+            let pulse = CABasicAnimation(keyPath: "transform.scale")
+            pulse.fromValue = 1.0 - intensity
+            pulse.toValue = 1.0 + intensity
+            pulse.duration = halfPeriod
+            pulse.autoreverses = true
+            pulse.repeatCount = .infinity
+            pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            pulse.beginTime = groupNow
+            groupLayer.add(pulse, forKey: "groupPulseScale")
+        }
+
+        for (idx, dot) in dotLayers.enumerated() {
+            dot.removeAnimation(forKey: "dotOpacity")
+            dot.transform = CATransform3DIdentity
+
+            let segStart = Double(idx) / 3.0
+            let segEnd = Double(idx + 1) / 3.0
+
+            if !shouldAnimate || localT >= totalDur {
+                let norm = min(1.0, max(0.0, localT / totalDur))
+                let u = min(1.0, max(0.0, (norm - segStart) / (segEnd - segStart)))
+                dot.opacity = dimAlpha + (litAlpha - dimAlpha) * Float(u)
+                continue
+            }
+
+            let nowLayerTime = dot.convertTime(sharedBeginTime, from: nil)
+            var times: [NSNumber] = [0.0]
+            var opVals: [Float] = [dimAlpha]
+            if segStart > 0.001 {
+                times.append(NSNumber(value: segStart))
+                opVals.append(dimAlpha)
+            }
+            times.append(NSNumber(value: segEnd))
+            opVals.append(litAlpha)
+            if segEnd < 0.999 {
+                times.append(1.0)
+                opVals.append(litAlpha)
+            }
+
+            // Pure color/opacity fill per dot (all sizing happens on the parent groupLayer)
+            dot.opacity = litAlpha
+            let opAnim = CAKeyframeAnimation(keyPath: "opacity")
+            opAnim.values = opVals
+            opAnim.keyTimes = times
+            opAnim.duration = totalDur / rate
+            opAnim.beginTime = nowLayerTime - (localT / rate)
+            opAnim.fillMode = .both
+            opAnim.isRemovedOnCompletion = false
+            dot.add(opAnim, forKey: "dotOpacity")
+        }
+        CATransaction.commit()
     }
 }

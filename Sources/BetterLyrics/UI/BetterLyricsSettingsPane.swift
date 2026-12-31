@@ -4,17 +4,10 @@ import SwiftUI
 /// Native Droppy Settings pane for Better Lyrics with a sliding Liquid Glass tab bar switching
 /// cleanly between General lyrics settings, Lyrics pop-out window settings, and Mini player settings.
 struct BetterLyricsSettingsPane: View {
-    enum SettingsTab: String, Hashable, CaseIterable {
-        case general
-        case popOut
-        case miniPlayer
-    }
-
     @ObservedObject var droplet: BetterLyricsDroplet
-    @State private var selectedTab: SettingsTab? = .general
 
-    private var activeTab: SettingsTab {
-        selectedTab ?? .general
+    private var activeTab: BetterLyricsSettingsTab {
+        droplet.selectedSettingsTab ?? .general
     }
 
     var body: some View {
@@ -25,25 +18,25 @@ struct BetterLyricsSettingsPane: View {
                     "Settings section",
                     items: [
                         DropletGlassTabBarItem(
-                            id: SettingsTab.general,
+                            id: BetterLyricsSettingsTab.general,
                             title: "General",
                             systemImage: "quote.bubble",
                             showsTitle: true
                         ),
                         DropletGlassTabBarItem(
-                            id: SettingsTab.popOut,
+                            id: BetterLyricsSettingsTab.popOut,
                             title: "Pop-out",
                             systemImage: "rectangle.on.rectangle",
                             showsTitle: true
                         ),
                         DropletGlassTabBarItem(
-                            id: SettingsTab.miniPlayer,
+                            id: BetterLyricsSettingsTab.miniPlayer,
                             title: "Mini player",
                             systemImage: "play.rectangle.fill",
                             showsTitle: true
                         ),
                     ],
-                    selection: $selectedTab,
+                    selection: $droplet.selectedSettingsTab,
                     size: .toolbar
                 )
                 Spacer(minLength: 0)
@@ -78,6 +71,13 @@ struct BetterLyricsSettingsPane: View {
                 range: 0...4,
                 step: 1
             )
+            DropletSliderRow(
+                title: "Background lyric size",
+                value: "\(Int((droplet.bgLyricFontScale * 100).rounded()))%",
+                binding: droplet.bgLyricFontScalePercentBinding,
+                range: 50...100,
+                step: 5
+            )
             DropletControlRow(title: "Active player") {
                 DropletValuePill(text: activePlayerStatus)
             }
@@ -99,6 +99,113 @@ struct BetterLyricsSettingsPane: View {
                     droplet.controller.retryLyrics()
                 }
                 .disabled(!droplet.controller.song.hasTrack)
+            }
+        }
+
+        DropletSettingsSection {
+            settingsSectionHeader("Word glow & wave")
+        } content: {
+            let wave = droplet.wordWaveConfig
+            DropletSettingsCard {
+                DropletToggleRow(
+                    title: "Belted word glow & wave",
+                    subtitle: "Lifts sustained words in a flowing wave with a glow that builds as notes are held longer.",
+                    isOn: droplet.wordWaveEnabledBinding
+                )
+                if wave.enabled {
+                    DropletSliderRow(
+                        title: "Glow intensity",
+                        value: "\(Int((wave.glowIntensity * 100).rounded()))%",
+                        binding: droplet.wordWaveGlowIntensityPercentBinding,
+                        range: 0...100,
+                        step: 5
+                    )
+                    DropletSliderRow(
+                        title: "Wave height",
+                        value: String(format: "%.1f pt", Double(wave.waveHeight)),
+                        binding: droplet.wordWaveHeightBinding,
+                        range: 0...8,
+                        step: 0.5
+                    )
+                    DropletSliderRow(
+                        title: "Wave scale",
+                        value: "\(Int((wave.waveScale * 100).rounded()))%",
+                        binding: droplet.wordWaveScalePercentBinding,
+                        range: 0...12,
+                        step: 1
+                    )
+                    DropletSliderRow(
+                        title: "Trigger length",
+                        value: String(format: "%.1f s", wave.minDuration),
+                        binding: droplet.wordWaveMinDurationBinding,
+                        range: 0.5...2.0,
+                        step: 0.1
+                    )
+                }
+            }
+        }
+
+        DropletSettingsSection {
+            settingsSectionHeader("Instrumental dots")
+        } content: {
+            let dots = droplet.instrumentalDotsConfig
+            DropletSettingsCard {
+                DropletSliderRow(
+                    title: "Dot 1 size",
+                    value: String(format: "%.1f pt", Double(dots.dot1Size)),
+                    binding: droplet.dotsDot1SizeBinding,
+                    range: 4...16,
+                    step: 0.5
+                )
+                DropletSliderRow(
+                    title: "Dot 2 size",
+                    value: String(format: "%.1f pt", Double(dots.dot2Size)),
+                    binding: droplet.dotsDot2SizeBinding,
+                    range: 4...16,
+                    step: 0.5
+                )
+                DropletSliderRow(
+                    title: "Dot 3 size",
+                    value: String(format: "%.1f pt", Double(dots.dot3Size)),
+                    binding: droplet.dotsDot3SizeBinding,
+                    range: 4...16,
+                    step: 0.5
+                )
+                DropletSliderRow(
+                    title: "Dot spacing",
+                    value: String(format: "%.1f pt", Double(dots.spacing)),
+                    binding: droplet.dotsSpacingBinding,
+                    range: 2...18,
+                    step: 0.5
+                )
+                DropletSliderRow(
+                    title: "Vertical padding",
+                    value: "\(Int(dots.verticalPadding.rounded())) pt",
+                    binding: droplet.dotsVerticalPaddingBinding,
+                    range: 0...28,
+                    step: 1
+                )
+                DropletSliderRow(
+                    title: "Edge padding",
+                    value: "\(Int(dots.leadingPadding.rounded())) pt",
+                    binding: droplet.dotsLeadingPaddingBinding,
+                    range: 0...24,
+                    step: 1
+                )
+                DropletSliderRow(
+                    title: "Pulse speed",
+                    value: String(format: "%.1f×", dots.pulseSpeed),
+                    binding: droplet.dotsPulseSpeedBinding,
+                    range: 0.2...3.0,
+                    step: 0.1
+                )
+                DropletSliderRow(
+                    title: "Pulse intensity",
+                    value: "\(Int((dots.pulseIntensity * 100).rounded()))%",
+                    binding: droplet.dotsPulseIntensityPercentBinding,
+                    range: 0...50,
+                    step: 2
+                )
             }
         }
 
@@ -159,6 +266,13 @@ struct BetterLyricsSettingsPane: View {
                 subtitle: "Keeps the pop-out lyrics window above other apps.",
                 isOn: droplet.popOutAlwaysOnTopBinding
             )
+            DropletSliderRow(
+                title: "Lyric font size",
+                value: "\(Int(droplet.popOutLyricFontSize.rounded())) pt",
+                binding: droplet.popOutLyricFontSizeSliderBinding,
+                range: 12...32,
+                step: 1
+            )
             DropletControlRow(
                 title: "Keyboard shortcut",
                 infoTip: "Toggle the pop-out lyrics window from anywhere."
@@ -199,6 +313,34 @@ struct BetterLyricsSettingsPane: View {
                 value: "\(Int((droplet.miniPlayerScale * 100).rounded()))%",
                 binding: droplet.miniPlayerScalePercentBinding,
                 range: 75...135,
+                step: 5
+            )
+            DropletSliderRow(
+                title: "Lyric font size",
+                value: "\(Int(droplet.miniPlayerLyricFontSize.rounded())) pt",
+                binding: droplet.miniPlayerLyricFontSizeSliderBinding,
+                range: 12...32,
+                step: 1
+            )
+            DropletSliderRow(
+                title: "Background saturation",
+                value: "\(Int((droplet.miniPlayerBgSaturation * 100).rounded()))%",
+                binding: droplet.miniPlayerBgSaturationPercentBinding,
+                range: 0...180,
+                step: 5
+            )
+            DropletSliderRow(
+                title: "Background darkness",
+                value: "\(Int((droplet.miniPlayerBgDarkness * 100).rounded()))%",
+                binding: droplet.miniPlayerBgDarknessPercentBinding,
+                range: 0...90,
+                step: 5
+            )
+            DropletSliderRow(
+                title: "Rim highlight",
+                value: "\(Int((droplet.miniPlayerRimIntensity * 100).rounded()))%",
+                binding: droplet.miniPlayerRimIntensityPercentBinding,
+                range: 0...100,
                 step: 5
             )
             DropletControlRow(

@@ -441,8 +441,8 @@ enum TrackMediaExtras {
         let pxW = cg?.width ?? Int(image.size.width)
         let pxH = cg?.height ?? Int(image.size.height)
         let (primary, secondary) = extractVibrantGradientColors(from: image)
-        let blurred = makeEdgeClampedBlurredArtwork(from: image) ?? image
-        let lightBottom = isBottomBandAboveRGB230(in: blurred)
+        let blurred = makeMirroredBlurredArtwork(from: image) ?? image
+        let lightBottom = isBottomControlsBandAboveRGB230(in: blurred)
         let accentLight = isColorAboveRGB230(primary)
         return ResolvedArtwork(
             image: image,
@@ -456,14 +456,15 @@ enum TrackMediaExtras {
         )
     }
 
-    /// Samples the bottom band behind the Expanded progress bar (`y: 72%...96%`) in sRGB 0...255
-    /// and returns `true` strictly when R > 230 AND G > 230 AND B > 230.
-    private static func isBottomBandAboveRGB230(in image: NSImage) -> Bool {
-        guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+    /// Samples the bottom ~28% band of the seamless upright+mirrored blurred backdrop (the exact
+    /// mirrored reflection sitting behind the Expanded progress bar and transport controls) in sRGB
+    /// 0...255 and returns `true` strictly when R > 230 AND G > 230 AND B > 230.
+    private static func isBottomControlsBandAboveRGB230(in backdropImage: NSImage) -> Bool {
+        guard let cgImage = backdropImage.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
             return false
         }
         let width = 32
-        let height = 32
+        let height = 44
         var pixels = [UInt8](repeating: 0, count: width * height * 4)
         guard let ctx = CGContext(
             data: &pixels,
@@ -479,9 +480,10 @@ enum TrackMediaExtras {
         ctx.interpolationQuality = .low
         ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
 
-        // In CGContext origin is bottom-left, so y=0...9 covers the bottom ~30% of the image.
+        // In CGBitmapContext memory, scanline 0 is the top of the image and scanline `height - 1`
+        // is the bottom; rows 31..<43 cover the bottom ~28% behind the progress bar & controls.
         var rSum = 0.0, gSum = 0.0, bSum = 0.0, count = 0.0
-        for row in 1..<10 {
+        for row in 31..<43 {
             for col in 2..<(width - 2) {
                 let idx = (row * width + col) * 4
                 let a = Double(pixels[idx + 3])
@@ -507,19 +509,24 @@ enum TrackMediaExtras {
             && (ns.blueComponent * 255.0) > 230.0
     }
 
-    /// Creates a lush, recognizable, 100%-opaque edge-clamped blurred version of the album cover
-    /// once per track. `clampedToExtent()` guarantees edges NEVER fade to transparent.
-    static func makeEdgeClampedBlurredArtwork(from image: NSImage, dimension: Int = 240, blurSigma: Double = 8.5) -> NSImage? {
+    /// Creates a single seamless Expanded-aspect (`290:396`) blurred backdrop whose upper square is
+    /// the upright cover and whose lower extension is its exact vertical mirror reflection across
+    /// the bottom edge, blurred once with `CIGaussianBlur` for zero seams (both at rest and mid-morph)
+    /// and 0% live blur CPU.
+    static func makeMirroredBlurredArtwork(from image: NSImage, width: Int = 200, totalHeight: Int = 274, blurSigma: Double = 14.0) -> NSImage? {
         guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
             return nil
         }
-        let targetRect = CGRect(x: 0, y: 0, width: dimension, height: dimension)
+        let w = CGFloat(width)
+        let h = CGFloat(totalHeight)
+        let mirrorH = max(1, h - w)
+        let targetRect = CGRect(x: 0, y: 0, width: w, height: h)
         guard let ctx = CGContext(
             data: nil,
-            width: dimension,
-            height: dimension,
+            width: width,
+            height: totalHeight,
             bitsPerComponent: 8,
-            bytesPerRow: dimension * 4,
+            bytesPerRow: width * 4,
             space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else {
@@ -528,32 +535,39 @@ enum TrackMediaExtras {
         ctx.interpolationQuality = .medium
         let srcW = CGFloat(cgImage.width)
         let srcH = CGFloat(cgImage.height)
-        let scale = max(CGFloat(dimension) / max(1, srcW), CGFloat(dimension) / max(1, srcH))
+        let scale = max(w / max(1, srcW), w / max(1, srcH))
         let drawW = srcW * scale
         let drawH = srcH * scale
-        ctx.draw(cgImage, in: CGRect(
-            x: (CGFloat(dimension) - drawW) * 0.5,
-            y: (CGFloat(dimension) - drawH) * 0.5,
-            width: drawW,
-            height: drawH
-        ))
-        guard let smallCG = ctx.makeImage() else { return nil }
+        let drawX = (w - drawW) * 0.5
+        let drawYOffset = (w - drawH) * 0.5
 
-        let ci = CIImage(cgImage: smallCG)
+        // 1. Upper square (`deviceY = mirrorH ... h`): upright cover matching the Hero artwork 1:1.
+        ctx.saveGState()
+        ctx.clip(to: CGRect(x: 0, y: mirrorH, width: w, height: w))
+        ctx.draw(cgImage, in: CGRect(x: drawX, y: mirrorH + drawYOffset, width: drawW, height: drawH))
+        ctx.restoreGState()
+
+        // 2. Lower extension (`deviceY = 0 ... mirrorH`): vertically mirrored reflection touching the
+        //    bottom pixel row of the upright cover at `deviceY = mirrorH` with C0 symmetry.
+        ctx.saveGState()
+        ctx.clip(to: CGRect(x: 0, y: 0, width: w, height: mirrorH))
+        ctx.translateBy(x: 0, y: mirrorH)
+        ctx.scaleBy(x: 1, y: -1)
+        ctx.draw(cgImage, in: CGRect(x: drawX, y: drawYOffset, width: drawW, height: drawH))
+        ctx.restoreGState()
+
+        guard let compositeCG = ctx.makeImage() else { return nil }
+
+        let ci = CIImage(cgImage: compositeCG)
         let clampedBlurred = ci
             .clampedToExtent()
             .applyingGaussianBlur(sigma: blurSigma)
-            .applyingFilter("CIColorControls", parameters: [
-                kCIInputSaturationKey: 1.24,
-                kCIInputBrightnessKey: -0.02,
-                kCIInputContrastKey: 1.04,
-            ])
             .cropped(to: targetRect)
 
         guard let outCG = ciContext.createCGImage(clampedBlurred, from: targetRect) else {
             return nil
         }
-        return NSImage(cgImage: outCG, size: NSSize(width: dimension, height: dimension))
+        return NSImage(cgImage: outCG, size: NSSize(width: width, height: totalHeight))
     }
 
     /// Extracts two complementary vibrant colors from the album cover for the Compact/Mini

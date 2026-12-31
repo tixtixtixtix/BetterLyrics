@@ -59,6 +59,26 @@ enum MiniPlayerExpandedSubmode: String, Codable, Equatable, Sendable {
     case upNext
 }
 
+enum MiniPlayerVerticalAnchor: String, Codable, Equatable, Sendable {
+    case top
+    case center
+    case bottom
+
+    var swiftUIAlignment: Alignment {
+        switch self {
+        case .top: return .top
+        case .center: return .center
+        case .bottom: return .bottom
+        }
+    }
+}
+
+enum MiniPlayerHorizontalAnchor: String, Codable, Equatable, Sendable {
+    case leading
+    case center
+    case trailing
+}
+
 @MainActor
 @Observable
 final class MiniPlayerPresentationState {
@@ -90,10 +110,27 @@ final class MiniPlayerPresentationState {
     /// Fixed-canvas size (excluding transparent shadow padding) used during transitions & gestures
     /// so `NSWindow.setFrame` NEVER runs mid-motion — zero WindowServer backing-store stutter.
     var canvasSize: CGSize = MiniPlayerSizeTier.expanded.size(scale: 1.05)
-    /// Anchors the morphing card to either the bottom (`true`) or top (`false`) of `canvasSize`.
-    var cardAnchorBottom: Bool = true
+    /// Anchors the morphing card to top, vertical center, or bottom of `canvasSize` matching its snapped edge.
+    var verticalAnchor: MiniPlayerVerticalAnchor = .bottom
+    /// Tracks snapped horizontal edge (left / center / right) so rubber-band overshoot anchors to the exact corner.
+    var horizontalAnchor: MiniPlayerHorizontalAnchor = .trailing
     /// Continuous vertical offset inside `canvasSize` for edge-clamped transitions (zero alignment teleport).
     var cardExtraOffsetY: CGFloat = 0
+
+    /// Exact 9-point UnitPoint matching whichever corner, edge, or screen center the player is snapped to.
+    var anchorUnitPoint: UnitPoint {
+        switch (horizontalAnchor, verticalAnchor) {
+        case (.leading, .top): return .topLeading
+        case (.center, .top): return .top
+        case (.trailing, .top): return .topTrailing
+        case (.leading, .center): return .leading
+        case (.center, .center): return .center
+        case (.trailing, .center): return .trailing
+        case (.leading, .bottom): return .bottomLeading
+        case (.center, .bottom): return .bottom
+        case (.trailing, .bottom): return .bottomTrailing
+        }
+    }
 
     var lockedTargetSize: CGSize {
         if sizeTier == .compact && isCompactLyricsEnabled {
@@ -239,7 +276,7 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
 
     // Continuous interactive gesture scrubbing state
     private var isInteractiveGestureActive = false
-    private var gestureAnchorBottom = true
+    private var gestureAnchor: MiniPlayerVerticalAnchor = .bottom
     private var gestureCanvasRect: NSRect = .zero
     private var gestureVelocity: CGFloat = 0
     private var gestureLastTimestamp: TimeInterval = 0
@@ -314,36 +351,23 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
 
         let cardRect = restoredOrDefaultCardFrame()
         presentationState.canvasSize = cardRect.size
-        presentationState.cardAnchorBottom = true
+        presentationState.verticalAnchor = .bottom
         let winRect = windowRect(forCardRect: cardRect)
 
         let win = MiniPlayerPanel(
             contentRect: winRect,
-            styleMask: [.titled, .closable, .fullSizeContentView],
+            styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
         win.title = "Better Lyrics Mini Player"
-        win.titlebarAppearsTransparent = true
-        win.titleVisibility = .hidden
-        win.titlebarSeparatorStyle = .none
-        win.standardWindowButton(.closeButton)?.isHidden = true
-        if let minBtn = win.standardWindowButton(.miniaturizeButton) {
-            minBtn.isHidden = true
-            minBtn.isEnabled = false
-        }
-        if let zoomBtn = win.standardWindowButton(.zoomButton) {
-            zoomBtn.isHidden = true
-            zoomBtn.isEnabled = false
-        }
-
         win.isOpaque = false
         win.backgroundColor = .clear
         win.hasShadow = false
         win.isMovable = false
         win.isMovableByWindowBackground = false
         win.tabbingMode = .disallowed
-        win.becomesKeyOnlyIfNeeded = false
+        win.becomesKeyOnlyIfNeeded = true
         win.hidesOnDeactivate = false
         win.isReleasedWhenClosed = false
         win.acceptsMouseMovedEvents = true
@@ -368,6 +392,7 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
 
         applyFloatingBehavior(to: win, alwaysOnTop: droplet.miniPlayerAlwaysOnTop)
         updateCompactLyricsDirection(forCardRect: cardRect, on: win)
+        updateSnappedAnchors(forCardRect: cardRect, on: win)
 
         let rootView = MiniPlayerRootView(
             droplet: droplet,
@@ -556,14 +581,25 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         }
 
         let oldCard = currentVisualCardRect(on: win)
-        let screen = screenFor(rect: oldCard, fallbackWindow: win)
-        let anchorBottom = isBelowScreenMidpoint(cardRect: oldCard, on: win)
-        let anchorRight = screen.map { oldCard.midX > $0.frame.midX } ?? false
+        let vAnchor = verticalAnchor(forCardRect: oldCard, on: win)
+        let hAnchor = horizontalAnchor(forCardRect: oldCard, on: win)
 
         presentationState.scale = clamped
         let newSize = presentationState.lockedTargetSize
-        let newX = anchorRight ? (oldCard.maxX - newSize.width) : oldCard.minX
-        let newY = anchorBottom ? oldCard.minY : (oldCard.maxY - newSize.height)
+        let newX: CGFloat = {
+            switch hAnchor {
+            case .leading: return oldCard.minX
+            case .center: return oldCard.midX - newSize.width * 0.5
+            case .trailing: return oldCard.maxX - newSize.width
+            }
+        }()
+        let newY: CGFloat = {
+            switch vAnchor {
+            case .bottom: return oldCard.minY
+            case .center: return oldCard.midY - newSize.height * 0.5
+            case .top: return oldCard.maxY - newSize.height
+            }
+        }()
         let newCard = clampedCardRectToScreen(
             NSRect(x: newX, y: newY, width: newSize.width, height: newSize.height),
             on: win
@@ -575,7 +611,8 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         noAnim.disablesAnimations = true
         withTransaction(noAnim) {
             presentationState.canvasSize = newCard.size
-            presentationState.cardAnchorBottom = true
+            presentationState.verticalAnchor = vAnchor
+            presentationState.horizontalAnchor = hAnchor
         }
         win.setFrame(windowRect(forCardRect: newCard), display: true)
         win.contentView?.layoutSubtreeIfNeeded()
@@ -593,6 +630,10 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
             toggleUpNext()
         case .lyrics:
             toggleLyrics()
+        case .shuffle:
+            droplet?.controller.toggleShuffle()
+        case .repeatMode:
+            droplet?.controller.cycleRepeat()
         case .popOutLyrics:
             droplet?.togglePopOutWindow()
         case .seekBackward:
@@ -619,29 +660,15 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         guard lyricsLoaded || currentlyShowingLyrics else { return }
 
         switch presentationState.sizeTier {
-        case .mini:
+        case .mini, .compact:
             let cardNow = currentVisualCardRect(on: win)
-            let anchorBottom = isBelowScreenMidpoint(cardRect: cardNow, on: win)
+            let anchor = verticalAnchor(forCardRect: cardNow, on: win)
             performMorphTransition(
-                nextTier: .compact,
-                compactLyrics: true,
-                compactLyricsAbove: anchorBottom,
-                expandedSubmode: .artwork,
-                anchorBottom: anchorBottom,
-                animation: MiniPlayerMotion.morph
-            )
-        case .compact:
-            let turningOn = !presentationState.isCompactLyricsEnabled
-            let cardNow = currentVisualCardRect(on: win)
-            let anchorBottom = turningOn
-                ? isBelowScreenMidpoint(cardRect: cardNow, on: win)
-                : presentationState.compactLyricsAbove
-            performMorphTransition(
-                nextTier: .compact,
-                compactLyrics: turningOn,
-                compactLyricsAbove: anchorBottom,
-                expandedSubmode: .artwork,
-                anchorBottom: anchorBottom,
+                nextTier: .expanded,
+                compactLyrics: false,
+                compactLyricsAbove: anchor != .top,
+                expandedSubmode: .lyrics,
+                anchor: anchor,
                 animation: MiniPlayerMotion.morph
             )
         case .expanded:
@@ -669,13 +696,13 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
             persistMode()
         case .mini, .compact:
             let cardNow = currentVisualCardRect(on: win)
-            let anchorBottom = isBelowScreenMidpoint(cardRect: cardNow, on: win)
+            let anchor = verticalAnchor(forCardRect: cardNow, on: win)
             performMorphTransition(
                 nextTier: .expanded,
                 compactLyrics: false,
-                compactLyricsAbove: anchorBottom,
+                compactLyricsAbove: anchor != .top,
                 expandedSubmode: .upNext,
-                anchorBottom: anchorBottom,
+                anchor: anchor,
                 animation: MiniPlayerMotion.morph
             )
             droplet?.controller.refreshQueue()
@@ -685,13 +712,13 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
     func setTier(_ tier: MiniPlayerSizeTier) {
         guard let win = window, presentationState.stashedEdge == nil else { return }
         let cardNow = currentVisualCardRect(on: win)
-        let anchorBottom = isBelowScreenMidpoint(cardRect: cardNow, on: win)
+        let anchor = verticalAnchor(forCardRect: cardNow, on: win)
         performMorphTransition(
             nextTier: tier,
             compactLyrics: false,
-            compactLyricsAbove: anchorBottom,
+            compactLyricsAbove: anchor != .top,
             expandedSubmode: .artwork,
-            anchorBottom: anchorBottom,
+            anchor: anchor,
             animation: MiniPlayerMotion.morph
         )
     }
@@ -701,7 +728,7 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         compactLyrics: Bool,
         compactLyricsAbove: Bool,
         expandedSubmode: MiniPlayerExpandedSubmode,
-        anchorBottom: Bool,
+        anchor: MiniPlayerVerticalAnchor,
         animation: Animation
     ) {
         guard let win = window else { return }
@@ -714,6 +741,7 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
 
         let s = presentationState.scale
         let oldCardRect = currentVisualCardRect(on: win)
+        let hAnchor = horizontalAnchor(forCardRect: oldCardRect, on: win)
         let targetSize: CGSize = (nextTier == .compact && compactLyrics)
             ? CGSize(
                 width: (MiniPlayerSizeTier.baseWidth * s).rounded(),
@@ -721,19 +749,24 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
             )
             : nextTier.size(scale: s)
 
-        let rawTargetY = anchorBottom ? oldCardRect.minY : (oldCardRect.maxY - targetSize.height)
+        let rawTargetY: CGFloat = {
+            switch anchor {
+            case .bottom: return oldCardRect.minY
+            case .center: return oldCardRect.midY - targetSize.height * 0.5
+            case .top: return oldCardRect.maxY - targetSize.height
+            }
+        }()
         let newCardRect = clampedCardRectToScreen(
             NSRect(x: oldCardRect.minX, y: rawTargetY, width: targetSize.width, height: targetSize.height),
             on: win
         )
 
         let unionCardRect = oldCardRect.union(newCardRect)
-        let keepBottom = abs(newCardRect.minY - unionCardRect.minY) <= abs(newCardRect.maxY - unionCardRect.maxY)
-        let oldNaturalTopY = keepBottom ? (unionCardRect.height - oldCardRect.height) : 0
+        let oldNaturalTopY = naturalTopY(cardHeight: oldCardRect.height, canvasHeight: unionCardRect.height, anchor: anchor)
         let oldActualTopY = unionCardRect.maxY - oldCardRect.maxY
         let oldExtraOffsetY = oldActualTopY - oldNaturalTopY
 
-        let newNaturalTopY = keepBottom ? (unionCardRect.height - newCardRect.height) : 0
+        let newNaturalTopY = naturalTopY(cardHeight: newCardRect.height, canvasHeight: unionCardRect.height, anchor: anchor)
         let newActualTopY = unionCardRect.maxY - newCardRect.maxY
         let newExtraOffsetY = newActualTopY - newNaturalTopY
 
@@ -743,7 +776,8 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         noAnim.disablesAnimations = true
         withTransaction(noAnim) {
             presentationState.canvasSize = unionCardRect.size
-            presentationState.cardAnchorBottom = keepBottom
+            presentationState.verticalAnchor = anchor
+            presentationState.horizontalAnchor = hAnchor
             presentationState.cardExtraOffsetY = oldExtraOffsetY
         }
         let unionWinRect = windowRect(forCardRect: unionCardRect)
@@ -786,7 +820,6 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         noAnim.disablesAnimations = true
         withTransaction(noAnim) {
             presentationState.canvasSize = targetCard.size
-            presentationState.cardAnchorBottom = true
             presentationState.cardExtraOffsetY = 0
         }
         let finalWinRect = windowRect(forCardRect: targetCard)
@@ -839,29 +872,25 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
     private func stepDiscrete(grow: Bool) {
         guard let win = window else { return }
         let cardNow = currentVisualCardRect(on: win)
-        let anchorBottom = isBelowScreenMidpoint(cardRect: cardNow, on: win)
+        let anchor = verticalAnchor(forCardRect: cardNow, on: win)
+        let lyricsAbove = anchor != .top
         let cur = presentationState.sizeTier
         if grow {
             switch cur {
             case .mini:
-                performMorphTransition(nextTier: .compact, compactLyrics: false, compactLyricsAbove: anchorBottom, expandedSubmode: .artwork, anchorBottom: anchorBottom, animation: MiniPlayerMotion.morph)
+                performMorphTransition(nextTier: .compact, compactLyrics: false, compactLyricsAbove: lyricsAbove, expandedSubmode: .artwork, anchor: anchor, animation: MiniPlayerMotion.morph)
             case .compact:
                 let sub: MiniPlayerExpandedSubmode = presentationState.isCompactLyricsEnabled ? .lyrics : .artwork
-                performMorphTransition(nextTier: .expanded, compactLyrics: false, compactLyricsAbove: anchorBottom, expandedSubmode: sub, anchorBottom: anchorBottom, animation: MiniPlayerMotion.morph)
+                performMorphTransition(nextTier: .expanded, compactLyrics: false, compactLyricsAbove: lyricsAbove, expandedSubmode: sub, anchor: anchor, animation: MiniPlayerMotion.morph)
             case .expanded:
                 playDiscreteBoundaryPulse(grow: true)
             }
         } else {
             switch cur {
             case .expanded:
-                let keepLyrics = presentationState.expandedSubmode == .lyrics
-                performMorphTransition(nextTier: .compact, compactLyrics: keepLyrics, compactLyricsAbove: anchorBottom, expandedSubmode: .artwork, anchorBottom: anchorBottom, animation: MiniPlayerMotion.morph)
+                performMorphTransition(nextTier: .compact, compactLyrics: false, compactLyricsAbove: lyricsAbove, expandedSubmode: .artwork, anchor: anchor, animation: MiniPlayerMotion.morph)
             case .compact:
-                if presentationState.isCompactLyricsEnabled {
-                    performMorphTransition(nextTier: .compact, compactLyrics: false, compactLyricsAbove: anchorBottom, expandedSubmode: .artwork, anchorBottom: anchorBottom, animation: MiniPlayerMotion.morph)
-                } else {
-                    performMorphTransition(nextTier: .mini, compactLyrics: false, compactLyricsAbove: anchorBottom, expandedSubmode: .artwork, anchorBottom: anchorBottom, animation: MiniPlayerMotion.morph)
-                }
+                performMorphTransition(nextTier: .mini, compactLyrics: false, compactLyricsAbove: lyricsAbove, expandedSubmode: .artwork, anchor: anchor, animation: MiniPlayerMotion.morph)
             case .mini:
                 playDiscreteBoundaryPulse(grow: false)
             }
@@ -891,14 +920,23 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         gestureIdleFinishItem = nil
 
         let cardNow = currentVisualCardRect(on: win)
-        let anchorBottom = isBelowScreenMidpoint(cardRect: cardNow, on: win)
+        let vAnchor = verticalAnchor(forCardRect: cardNow, on: win)
+        let hAnchor = horizontalAnchor(forCardRect: cardNow, on: win)
         let maxSize = MiniPlayerSizeTier.expanded.size(scale: presentationState.scale)
-        let rawCanvasY = anchorBottom ? cardNow.minY : (cardNow.maxY - maxSize.height)
+        let rawCanvasY: CGFloat = {
+            switch vAnchor {
+            case .bottom: return cardNow.minY
+            case .center: return cardNow.midY - maxSize.height * 0.5
+            case .top: return cardNow.maxY - maxSize.height
+            }
+        }()
         let fullCanvasRect = clampedCardRectToScreen(
             NSRect(x: cardNow.minX, y: rawCanvasY, width: maxSize.width, height: maxSize.height),
             on: win
         )
-        let pinnedBottom = abs(cardNow.minY - fullCanvasRect.minY) <= abs(cardNow.maxY - fullCanvasRect.maxY)
+        let initialNaturalTopY = naturalTopY(cardHeight: cardNow.height, canvasHeight: fullCanvasRect.height, anchor: vAnchor)
+        let initialActualTopY = fullCanvasRect.maxY - cardNow.maxY
+        let initialExtraOffsetY = initialActualTopY - initialNaturalTopY
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -906,8 +944,9 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         noAnim.disablesAnimations = true
         withTransaction(noAnim) {
             presentationState.canvasSize = fullCanvasRect.size
-            presentationState.cardAnchorBottom = pinnedBottom
-            presentationState.cardExtraOffsetY = 0
+            presentationState.verticalAnchor = vAnchor
+            presentationState.horizontalAnchor = hAnchor
+            presentationState.cardExtraOffsetY = initialExtraOffsetY
         }
         let fullWinRect = windowRect(forCardRect: fullCanvasRect)
         if win.frame != fullWinRect {
@@ -917,7 +956,7 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         CATransaction.commit()
 
         isInteractiveGestureActive = true
-        gestureAnchorBottom = pinnedBottom
+        gestureAnchor = vAnchor
         gestureCanvasRect = fullCanvasRect
         gestureVelocity = 0
         gestureLastTimestamp = timestamp
@@ -952,10 +991,9 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         live.disablesAnimations = true
         withTransaction(live) {
             presentationState.morphLevel = next
+            presentationState.compactLyricsProgress = 0
             if gestureStartedWithLyrics {
-                let cProg = max(0, min(1, 1.0 - abs(next - 1.0) * 1.4))
                 let eProg = max(0, min(1, (next - 1.15) / 0.85))
-                presentationState.compactLyricsProgress = next <= 1.0 ? max(0, next) : cProg
                 presentationState.expandedOverlayProgress = eProg
                 if next > 1.25 {
                     presentationState.expandedSubmode = .lyrics
@@ -996,7 +1034,7 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         }
 
         let nextTier = MiniPlayerSizeTier.fromMorph(targetLevel)
-        let keepCompactLyrics = (nextTier == .compact) && gestureStartedWithLyrics && cur >= 0.72
+        let keepCompactLyrics = false
         let nextSubmode: MiniPlayerExpandedSubmode = {
             guard nextTier == .expanded else { return .artwork }
             if gestureStartedWithLyrics { return .lyrics }
@@ -1023,9 +1061,13 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
                 height: (MiniPlayerSizeTier.baseCompactLyricsHeight * s).rounded()
             )
             : nextTier.size(scale: s)
-        let targetY = gestureAnchorBottom
-            ? gestureCanvasRect.minY
-            : (gestureCanvasRect.maxY - finalSize.height)
+        let targetY: CGFloat = {
+            switch gestureAnchor {
+            case .bottom: return gestureCanvasRect.minY
+            case .center: return gestureCanvasRect.midY - finalSize.height * 0.5
+            case .top: return gestureCanvasRect.maxY - finalSize.height
+            }
+        }()
         let finalCardRect = NSRect(x: gestureCanvasRect.minX, y: targetY, width: finalSize.width, height: finalSize.height)
         pendingTargetCardRect = finalCardRect
 
@@ -1034,7 +1076,7 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
             presentationState.morphLevel = targetLevel
             presentationState.isCompactLyricsEnabled = keepCompactLyrics
             presentationState.compactLyricsProgress = keepCompactLyrics ? 1.0 : 0.0
-            presentationState.compactLyricsAbove = gestureAnchorBottom
+            presentationState.compactLyricsAbove = (gestureAnchor != .top)
             presentationState.expandedSubmode = nextSubmode
             presentationState.expandedOverlayProgress = (nextTier == .expanded && nextSubmode != .artwork) ? 1.0 : 0.0
             presentationState.cardExtraOffsetY = 0
@@ -1055,9 +1097,13 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         let pad = Self.shadowPad
         let s = presentationState.scale
         let cardSize = presentationState.lockedTargetSize
-        let cardMinY: CGFloat = presentationState.cardAnchorBottom
-            ? pad
-            : (win.frame.height - pad - cardSize.height)
+        let cardMinY: CGFloat = {
+            switch presentationState.verticalAnchor {
+            case .bottom: return pad
+            case .center: return (win.frame.height - cardSize.height) * 0.5
+            case .top: return win.frame.height - pad - cardSize.height
+            }
+        }()
         let localY = windowPoint.y - cardMinY
         guard localY >= 0 && localY <= cardSize.height else { return false }
 
@@ -1149,6 +1195,7 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
 
         if holdFree {
             updateCompactLyricsDirection(forCardRect: cardNow, on: win, animated: true)
+            updateSnappedAnchors(forCardRect: cardNow, on: win)
             schedulePersistCardFrame(cardNow)
             return
         }
@@ -1277,7 +1324,7 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
                 noAnim.disablesAnimations = true
                 withTransaction(noAnim) {
                     self.presentationState.canvasSize = stepSize
-                    self.presentationState.cardAnchorBottom = true
+                    self.presentationState.verticalAnchor = .bottom
                     self.presentationState.cardExtraOffsetY = 0
                 }
             },
@@ -1288,10 +1335,10 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
                 withTransaction(noAnim) {
                     self.presentationState.isStashAnimating = false
                     self.presentationState.canvasSize = targetCardRect.size
-                    self.presentationState.cardAnchorBottom = true
                     self.presentationState.cardExtraOffsetY = 0
                 }
                 self.updateCompactLyricsDirection(forCardRect: targetCardRect, on: win, animated: true)
+                self.updateSnappedAnchors(forCardRect: targetCardRect, on: win)
                 self.schedulePersistCardFrame(targetCardRect)
             }
         )
@@ -1346,7 +1393,7 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
                 noAnim.disablesAnimations = true
                 withTransaction(noAnim) {
                     self.presentationState.canvasSize = stepSize
-                    self.presentationState.cardAnchorBottom = true
+                    self.presentationState.verticalAnchor = .bottom
                     self.presentationState.cardExtraOffsetY = 0
                 }
             },
@@ -1468,6 +1515,7 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         let finalCardRect = NSRect(origin: target, size: cardRect.size)
         if hypot(target.x - cardRect.origin.x, target.y - cardRect.origin.y) < 1.0 {
             updateCompactLyricsDirection(forCardRect: finalCardRect, on: win, animated: true)
+            updateSnappedAnchors(forCardRect: finalCardRect, on: win)
             schedulePersistCardFrame(finalCardRect)
             return
         }
@@ -1482,6 +1530,7 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
             onComplete: { [weak self] in
                 guard let self, let win = self.window else { return }
                 self.updateCompactLyricsDirection(forCardRect: finalCardRect, on: win, animated: true)
+                self.updateSnappedAnchors(forCardRect: finalCardRect, on: win)
                 self.schedulePersistCardFrame(finalCardRect)
             }
         )
@@ -1500,7 +1549,7 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
 
     func setOptionHeld(_ held: Bool) {
         guard presentationState.isOptionHeld != held else { return }
-        withAnimation(.easeOut(duration: 0.14)) {
+        withAnimation(.easeOut(duration: 0.07)) {
             presentationState.isOptionHeld = held
         }
     }
@@ -1512,12 +1561,12 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
             idleCollapseWorkItem = nil
             setOptionHeld(NSEvent.modifierFlags.contains(.option))
             guard hoverOptionTimer == nil else { return }
-            let timer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
+            let timer = Timer.scheduledTimer(withTimeInterval: 0.03, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     self?.setOptionHeld(NSEvent.modifierFlags.contains(.option))
                 }
             }
-            timer.tolerance = 0.03
+            timer.tolerance = 0.015
             RunLoop.main.add(timer, forMode: .common)
             hoverOptionTimer = timer
         } else {
@@ -1569,9 +1618,13 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         let pad = Self.shadowPad
         let size = presentationState.lockedTargetSize
         let x = win.frame.minX + pad
-        let y = presentationState.cardAnchorBottom
-            ? (win.frame.minY + pad)
-            : (win.frame.maxY - pad - size.height)
+        let y: CGFloat = {
+            switch presentationState.verticalAnchor {
+            case .bottom: return win.frame.minY + pad
+            case .center: return win.frame.midY - size.height * 0.5
+            case .top: return win.frame.maxY - pad - size.height
+            }
+        }()
         return NSRect(x: x, y: y, width: size.width, height: size.height)
     }
 
@@ -1630,13 +1683,43 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         }
     }
 
-    private func isBelowScreenMidpoint(cardRect: NSRect, on win: NSWindow) -> Bool {
-        guard let screen = screenFor(rect: cardRect, fallbackWindow: win) else { return true }
-        return cardRect.midY < screen.frame.midY
+    private func verticalAnchor(forCardRect cardRect: NSRect, on win: NSWindow) -> MiniPlayerVerticalAnchor {
+        guard let screen = screenFor(rect: cardRect, fallbackWindow: win) else { return .bottom }
+        let visible = screen.visibleFrame
+        let full = screen.frame
+        if (visible.minY - full.minY) >= 24 && cardRect.minY < visible.minY + 12 {
+            return .bottom
+        }
+        let relY = (cardRect.midY - visible.minY) / max(1, visible.height)
+        if relY > 0.64 { return .top }
+        if relY < 0.36 { return .bottom }
+        return .center
+    }
+
+    private func horizontalAnchor(forCardRect cardRect: NSRect, on win: NSWindow) -> MiniPlayerHorizontalAnchor {
+        guard let screen = screenFor(rect: cardRect, fallbackWindow: win) else { return .trailing }
+        let visible = screen.visibleFrame
+        let relX = (cardRect.midX - visible.minX) / max(1, visible.width)
+        if relX < 0.36 { return .leading }
+        if relX > 0.64 { return .trailing }
+        return .center
+    }
+
+    private func updateSnappedAnchors(forCardRect cardRect: NSRect, on win: NSWindow) {
+        presentationState.verticalAnchor = verticalAnchor(forCardRect: cardRect, on: win)
+        presentationState.horizontalAnchor = horizontalAnchor(forCardRect: cardRect, on: win)
+    }
+
+    private func naturalTopY(cardHeight: CGFloat, canvasHeight: CGFloat, anchor: MiniPlayerVerticalAnchor) -> CGFloat {
+        switch anchor {
+        case .top: return 0
+        case .center: return (canvasHeight - cardHeight) * 0.5
+        case .bottom: return canvasHeight - cardHeight
+        }
     }
 
     private func updateCompactLyricsDirection(forCardRect cardRect: NSRect, on win: NSWindow, animated: Bool = false) {
-        let above = isBelowScreenMidpoint(cardRect: cardRect, on: win)
+        let above = verticalAnchor(forCardRect: cardRect, on: win) != .top
         guard above != presentationState.compactLyricsAbove else { return }
         if animated {
             withAnimation(MiniPlayerMotion.morph) {
@@ -1720,9 +1803,9 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         if let saved = droplet?.host?.preferences.value(forKey: Self.modePrefKey, as: SavedMode.self) {
             presentationState.sizeTier = saved.tier
             presentationState.morphLevel = saved.tier.morphTarget
-            presentationState.isCompactLyricsEnabled = saved.compactLyrics
-            presentationState.compactLyricsProgress = saved.compactLyrics ? 1.0 : 0.0
-            presentationState.expandedSubmode = saved.submode
+            presentationState.isCompactLyricsEnabled = false
+            presentationState.compactLyricsProgress = 0.0
+            presentationState.expandedSubmode = saved.tier == .expanded ? saved.submode : .artwork
             presentationState.expandedOverlayProgress = (saved.tier == .expanded && saved.submode != .artwork) ? 1.0 : 0.0
         } else {
             presentationState.sizeTier = .expanded
@@ -1811,7 +1894,7 @@ struct MiniPlayerRootView: View {
         )
         .opacity(collapsed ? 0.0 : 1.0)
         .allowsHitTesting(!collapsed)
-        .frame(width: canvas.width, height: canvas.height, alignment: presentation.cardAnchorBottom ? .bottom : .top)
+        .frame(width: canvas.width, height: canvas.height, alignment: presentation.verticalAnchor.swiftUIAlignment)
         .padding(pad)
         .frame(
             width: canvas.width + pad * 2,
@@ -1894,7 +1977,7 @@ private struct MiniPlayerMorphStage: View, Animatable {
         let scaleX = (1.0 - rubberDeltaY * 0.5) * idleScale
         let scaleY = (1.0 + rubberDeltaY) * idleScale
 
-        ZStack(alignment: presentation.cardAnchorBottom ? .bottom : .top) {
+        ZStack(alignment: presentation.verticalAnchor.swiftUIAlignment) {
             if isStashed {
                 nativeStashedTabView(width: canvas.width, height: canvas.height)
                     .transition(.opacity)
@@ -1915,12 +1998,12 @@ private struct MiniPlayerMorphStage: View, Animatable {
                     .scaleEffect(
                         x: scaleX,
                         y: scaleY,
-                        anchor: presentation.cardAnchorBottom ? .bottom : .top
+                        anchor: presentation.anchorUnitPoint
                     )
                     .transition(.opacity)
             }
         }
-        .frame(width: canvas.width, height: canvas.height, alignment: presentation.cardAnchorBottom ? .bottom : .top)
+        .frame(width: canvas.width, height: canvas.height, alignment: presentation.verticalAnchor.swiftUIAlignment)
     }
 
     // MARK: - Native Apple Picture-in-Picture Stashed Edge Tab
@@ -2070,109 +2153,116 @@ private struct MiniPlayerMorphStage: View, Animatable {
         let expSubShiftY: CGFloat = (1.0 - expSubReveal) * travel
 
         let m01MetaX = lerp(72 * sc, 76 * sc, t01)
-        let m01MetaY = lerp(18 * sc, compactBaseY + 20 * sc, t01)
-        let m01WaveY = lerp(18 * sc, compactBaseY + 21 * sc, t01)
-        let waveBox = 36 * sc
-        let waveX = cardW - 14 * sc - waveBox
+        let m01MetaY = lerp(20 * sc, compactBaseY + 22 * sc, t01)
+        let m01WaveY = lerp(20 * sc, compactBaseY + 23 * sc, t01)
+        let waveBox = 32 * sc
+        let waveW = 21 * sc
+        let waveH = 16 * sc
+        // Align live waveform trailing edge cleanly with `cardW - 16 * sc` (matching `-2:00` and right button)
+        let waveX = cardW - 16 * sc - waveW
+        let miniWaveHitX = cardW - 10 * sc - waveBox
         let explicitAlpha = Double(min(1.0, max(0.0, (t01 - 0.25) / 0.55)))
 
-        // Matched exact bottom distances (79pt progress, 50pt transport) across Compact & Expanded
-        // so controls stay rock-solid with zero jump during upward growth!
+        // Matched exact bottom distances (79pt progress, 54pt transport) across Compact & Expanded:
+        // visible gap between progress bar and 32pt pause glyph == visible bottom padding == 19pt!
         let controlsAlpha = Double(min(1.0, max(0.0, (t01 - 0.16) / 0.84)))
         let controlsScale: CGFloat = LyricsMotion.isReduced ? 1.0 : (0.96 + 0.04 * CGFloat(controlsAlpha))
         let progressY = lerp(lerp(52 * sc, compactBaseY + 75 * sc, t01), 317 * sc, t12)
-        let transportY = lerp(lerp(74 * sc, compactBaseY + 104 * sc, t01), 346 * sc, t12)
+        let transportY = lerp(lerp(72 * sc, compactBaseY + 100 * sc, t01), 342 * sc, t12)
+
+        let bgSat = droplet.miniPlayerBgSaturation
+        let bgDark = droplet.miniPlayerBgDarkness
+        let isExpandedLightBackdrop: Bool = isMostlyExpanded && s < 0.45 && song.isLightProgressBackdrop
+        let useGreyProgressOnWhite: Bool = isExpandedLightBackdrop
+            || (!isMostlyExpanded && !compactOnDark && song.isAccentVeryLight)
 
         let compactTitleInk: Color = (compactOnDark ? Color.white : Color.black).opacity(song.hasTrack ? 0.96 : 0.62)
         let compactArtistInk: Color = (compactOnDark ? Color.white : Color.black).opacity(0.54)
-        let expTitleInk: Color = Color.white.opacity(song.hasTrack ? 0.98 : 0.68)
-        let expArtistInk: Color = Color.white.opacity(0.68)
-
-        let useGreyProgressOnWhite: Bool = (isMostlyExpanded && s < 0.45 && song.isLightProgressBackdrop)
-            || (!isMostlyExpanded && !compactOnDark && song.isAccentVeryLight)
+        let expHeroTitleInk: Color = isExpandedLightBackdrop
+            ? Color(red: 0.24, green: 0.24, blue: 0.27).opacity(song.hasTrack ? 0.86 : 0.62)
+            : Color.white.opacity(song.hasTrack ? 0.98 : 0.68)
+        let expHeroArtistInk: Color = isExpandedLightBackdrop
+            ? Color(red: 0.28, green: 0.28, blue: 0.31).opacity(0.72)
+            : Color.white.opacity(0.68)
+        let expSubTitleInk: Color = Color.white.opacity(song.hasTrack ? 0.98 : 0.68)
+        let expSubArtistInk: Color = Color.white.opacity(0.68)
 
         ZStack(alignment: .topLeading) {
-            // LAYER 0: Pure Droppy Panel Surface (constant settled cornerRadius — zero 120Hz glass flicker)
-            // + Smooth Blurred Album Art Cross-Fade
-            ZStack {
+            // LAYER 0: Pure Droppy Panel Surface (Mini & Compact Liquid Glass)
+            // + Vertically Mirrored Blurred Artwork Reflection for Expanded Artwork (`s == 0`)
+            // + Live Waveform-Color Ambient Backdrop for Expanded Lyrics & Up Next (`s == 1`)
+            ZStack(alignment: .topLeading) {
                 DroppyPanelSurface(cornerRadius: presentation.sizeTier.cornerRadius(scale: sc))
 
-                ZStack {
-                    ProgressiveFadeArtworkView(
-                        image: song.artworkBlurredImage ?? song.artworkImage,
-                        revision: song.artworkRevision,
-                        isPlaying: song.isPlaying,
-                        isActive: isLiveActive,
-                        cornerRadius: 0,
-                        isHero: true
-                    )
-                    LinearGradient(
-                        colors: [
-                            Color.black.opacity(0.42 * Double(s)),
-                            Color.black.opacity(0.06 + 0.44 * Double(s)),
-                            Color.black.opacity(0.22 + 0.36 * Double(s)),
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
+                // Expanded Artwork Non-Lyrics Backdrop: single seamless upright+mirrored blurred canvas
+                // (upper square matches Hero 1:1; lower band reflects the cover vertically with zero seam).
+                if s < 0.99 && t12 > 0.01 {
+                    ZStack(alignment: .topLeading) {
+                        ProgressiveFadeArtworkView(
+                            image: song.artworkBlurredImage ?? song.artworkImage,
+                            revision: song.artworkRevision,
+                            isPlaying: song.isPlaying,
+                            isActive: isLiveActive,
+                            cornerRadius: 0,
+                            isHero: true
+                        )
+                        .frame(width: cardW, height: cardH)
+
+                        LinearGradient(
+                            colors: [
+                                Color.black.opacity(0.0),
+                                Color.black.opacity(0.04),
+                                Color.black.opacity(isExpandedLightBackdrop ? 0.04 : 0.18),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    }
+                    .frame(width: cardW, height: cardH)
+                    .clipped()
+                    .opacity(Double(t12) * Double(1.0 - s))
                 }
-                .opacity(Double(t12))
+
+                // Expanded Lyrics / Up Next Backdrop: live waveform colors + Saturation & Darkness sliders
+                if s > 0.01 && t12 > 0.01 {
+                    ZStack {
+                        WaveformColorBackdropView(
+                            primaryColor: song.artworkAccentColor,
+                            secondaryColor: song.artworkSecondaryColor,
+                            saturation: bgSat,
+                            darkness: bgDark
+                        )
+                        Color.black.opacity(0.28)
+                    }
+                    .frame(width: cardW, height: cardH)
+                    .opacity(Double(t12) * Double(s))
+                }
             }
             .frame(width: cardW, height: cardH)
+            .zIndex(0)
 
-            // LAYER 1: Persistent Continuous Player Interior (explicit `.topLeading` alignment prevents vertical centering shift!)
+            // Persistent Single Full-Bleed Undistorted Album Artwork (Static + Animated Cover Video)
+            ProgressiveFadeArtworkView(
+                image: song.artworkImage,
+                videoURL: song.artworkVideoURL,
+                revision: song.artworkRevision,
+                isPlaying: song.isPlaying,
+                isActive: isLiveActive,
+                cornerRadius: artR,
+                isHero: isMostlyExpanded && s < 0.5,
+                heroBottomFade: heroBottomFade
+            )
+            .frame(width: artDim, height: artDim)
+            .shadow(color: Color.black.opacity(0.24 * Double(t12 * s)), radius: 8 * sc, y: 3 * sc)
+            .offset(x: artX, y: artY)
+            .allowsHitTesting(false)
+            .zIndex(1.0)
+
+            // LAYER 2: Crisp Foreground Player Content
             ZStack(alignment: .topLeading) {
                 if let controller, !isStashed {
                     MiniPlayerDragCatcher(controller: controller)
                         .frame(width: cardW, height: cardH)
-                }
-
-                // Persistent Single Album Artwork (Static + Apple Music Hardware-Decoded Animated Cover)
-                ProgressiveFadeArtworkView(
-                    image: song.artworkImage,
-                    videoURL: song.artworkVideoURL,
-                    revision: song.artworkRevision,
-                    isPlaying: song.isPlaying,
-                    isActive: isLiveActive,
-                    cornerRadius: artR,
-                    isHero: isMostlyExpanded && s < 0.5,
-                    heroBottomFade: heroBottomFade
-                )
-                .frame(width: artDim, height: artDim)
-                .shadow(color: Color.black.opacity(0.24 * Double(t12 * s)), radius: 8 * sc, y: 3 * sc)
-                .offset(x: artX, y: artY)
-                .allowsHitTesting(false)
-
-                // Compact + Lyrics Region (Fixed layout height, synced from Frame 0 — zero 120Hz blur pass!)
-                if cL > 0.02 && t12 < 0.85 {
-                    let lyricsOpacity = Double(cL * t01 * (1.0 - t12))
-                    let lyricsY: CGFloat = presentation.compactLyricsAbove ? 0 : (compactH + 1)
-                    let dividerY: CGFloat = presentation.compactLyricsAbove ? (compactLyricsStageH - 1) : compactH
-                    let slideY: CGFloat = LyricsMotion.isReduced ? 0 : CGFloat(1.0 - lyricsOpacity) * (presentation.compactLyricsAbove ? 8 * sc : -8 * sc)
-
-                    LyricsViewportHost(
-                        song: song,
-                        browseState: browseState,
-                        interactionFeedback: interactionFeedback,
-                        isOpen: isLiveActive,
-                        inkBase: usesDarkSurface ? .white : nil,
-                        fontScale: LyricsLayout.miniPlayerFontScale * sc,
-                        dragController: nil,
-                        onRetry: { droplet.controller.retryLyrics() },
-                        onSeek: { droplet.controller.seek(to: $0) }
-                    )
-                    .padding(.horizontal, 4 * sc)
-                    .padding(.vertical, 4 * sc)
-                    .frame(width: cardW, height: compactLyricsStageH - 1)
-                    .opacity(lyricsOpacity)
-                    .offset(x: 0, y: lyricsY + slideY)
-                    .allowsHitTesting(lyricsOpacity > 0.6 && !isStashed)
-
-                    Rectangle()
-                        .fill((compactOnDark ? Color.white : Color.black).opacity(0.14 * lyricsOpacity))
-                        .frame(width: cardW - 28 * sc, height: 1)
-                        .offset(x: 14 * sc, y: dividerY)
-                        .allowsHitTesting(false)
                 }
 
                 // Expanded Lyric / Up Next Middle Region (Pure GPU opacity + micro-slide, synced from Frame 0!)
@@ -2189,7 +2279,7 @@ private struct MiniPlayerMorphStage: View, Animatable {
                                 interactionFeedback: interactionFeedback,
                                 isOpen: isLiveActive,
                                 inkBase: .white,
-                                fontScale: LyricsLayout.miniPlayerFontScale * sc,
+                                fontScale: droplet.miniPlayerLyricFontSize / LyricsLayout.fontSize,
                                 dragController: nil,
                                 onRetry: { droplet.controller.retryLyrics() },
                                 onSeek: { droplet.controller.seek(to: $0) }
@@ -2207,10 +2297,10 @@ private struct MiniPlayerMorphStage: View, Animatable {
 
                 // STATIONARY HEADER SLOT 1: Mini & Compact (drifts up while fading & blurring out into Expanded)
                 if compactReveal > 0.005 {
-                    let compactMetaW = max(72 * sc, cardW - m01MetaX - 54 * sc)
+                    let compactMetaW = max(72 * sc, cardW - m01MetaX - 44 * sc)
                     headerMetaView(
-                        titleSize: 14.5 * sc,
-                        artistSize: 12.5 * sc,
+                        titleSize: 13.0 * sc,
+                        artistSize: 11.5 * sc,
                         titleInk: compactTitleInk,
                         artistInk: compactArtistInk,
                         usePlusLighter: false,
@@ -2226,18 +2316,22 @@ private struct MiniPlayerMorphStage: View, Animatable {
                     .id("meta-compact")
 
                     let showMiniPause = isMostlyMini && (isCardHovered || isMiniWaveformHovered) && song.hasTrack && !isStashed
+                    let compactUseGreyWave = !compactOnDark && song.isAccentVeryLight
+                    let compactWaveGrey = Color(red: 0.36, green: 0.36, blue: 0.39).opacity(0.68)
+                    let compactLead = compactUseGreyWave ? compactWaveGrey : song.artworkSecondaryColor
+                    let compactTrail = compactUseGreyWave ? compactWaveGrey : song.artworkAccentColor
                     ZStack {
-                        LiveWaveformView(
+                        MiniPlayerActivityIndicatorView(
+                            isAutoMixing: song.isAutoMixing,
                             isPlaying: song.isPlaying,
                             isActive: isLiveActive,
-                            leadingColor: song.artworkSecondaryColor,
-                            trailingColor: song.artworkAccentColor,
-                            barCount: 6,
-                            barWidth: 2.6 * sc,
-                            barSpacing: 2.2 * sc,
-                            maxHeight: 20 * sc
+                            leadingColor: compactLead,
+                            trailingColor: compactTrail,
+                            width: waveW,
+                            height: waveH,
+                            scale: sc,
+                            alignment: .center
                         )
-                        .frame(width: 28 * sc, height: 22 * sc)
                         .blur(radius: showMiniPause ? 3.5 : 0)
                         .opacity(showMiniPause ? 0.42 : 1.0)
 
@@ -2275,47 +2369,50 @@ private struct MiniPlayerMorphStage: View, Animatable {
                         }
                     }
                     .animation(.easeOut(duration: 0.15), value: showMiniPause)
-                    .offset(x: waveX, y: m01WaveY + compactShiftY)
+                    .offset(x: miniWaveHitX, y: m01WaveY + compactShiftY)
                     .id("wave-compact")
                 }
 
                 // STATIONARY HEADER SLOT 2: Expanded Artwork Hero (rises from below while unblurring into place)
                 if expHeroReveal > 0.005 {
                     let heroMetaX: CGFloat = 16 * sc
-                    let heroMetaW = max(72 * sc, cardW - heroMetaX - 54 * sc)
+                    let heroMetaW = max(72 * sc, cardW - heroMetaX - 44 * sc)
+                    let heroWaveColor: Color = isExpandedLightBackdrop
+                        ? Color(red: 0.28, green: 0.28, blue: 0.31).opacity(0.72)
+                        : Color.white.opacity(0.76)
                     headerMetaView(
-                        titleSize: 15.0 * sc,
-                        artistSize: 13.0 * sc,
-                        titleInk: expTitleInk,
-                        artistInk: expArtistInk,
-                        usePlusLighter: true,
-                        usesDarkSurface: true,
+                        titleSize: 13.5 * sc,
+                        artistSize: 12.0 * sc,
+                        titleInk: expHeroTitleInk,
+                        artistInk: expHeroArtistInk,
+                        usePlusLighter: !isExpandedLightBackdrop,
+                        usesDarkSurface: !isExpandedLightBackdrop,
+                        useGreyOnLightBackdrop: isExpandedLightBackdrop,
                         explicitAlpha: 1.0,
                         scale: sc
                     )
                     .frame(width: heroMetaW, alignment: .leading)
                     .opacity(Double(expHeroReveal))
                     .blur(radius: expHeroBlur)
-                    .offset(x: heroMetaX, y: 262 * sc + expHeroShiftY)
+                    .offset(x: heroMetaX, y: 268 * sc + expHeroShiftY)
                     .allowsHitTesting(false)
                     .id("meta-hero")
 
-                    LiveWaveformView(
+                    MiniPlayerActivityIndicatorView(
+                        isAutoMixing: song.isAutoMixing,
                         isPlaying: song.isPlaying,
                         isActive: isLiveActive,
-                        leadingColor: Color.white.opacity(0.76),
-                        trailingColor: Color.white.opacity(0.76),
-                        barCount: 6,
-                        barWidth: 2.6 * sc,
-                        barSpacing: 2.2 * sc,
-                        maxHeight: 20 * sc
+                        leadingColor: heroWaveColor,
+                        trailingColor: heroWaveColor,
+                        width: waveW,
+                        height: waveH,
+                        scale: sc,
+                        alignment: .trailing
                     )
-                    .frame(width: 28 * sc, height: 22 * sc)
-                    .blendMode(.plusLighter)
-                    .frame(width: waveBox, height: waveBox)
+                    .blendMode(isExpandedLightBackdrop ? .normal : .plusLighter)
                     .opacity(Double(expHeroReveal))
                     .blur(radius: expHeroBlur)
-                    .offset(x: waveX, y: 263 * sc + expHeroShiftY)
+                    .offset(x: waveX, y: 276 * sc + expHeroShiftY)
                     .allowsHitTesting(false)
                     .id("wave-hero")
                 }
@@ -2323,12 +2420,12 @@ private struct MiniPlayerMorphStage: View, Animatable {
                 // STATIONARY HEADER SLOT 3: Expanded Lyrics / Up Next (rises from below while unblurring into place)
                 if expSubReveal > 0.005 {
                     let subMetaX: CGFloat = 72 * sc
-                    let subMetaW = max(72 * sc, cardW - subMetaX - 54 * sc)
+                    let subMetaW = max(72 * sc, cardW - subMetaX - 44 * sc)
                     headerMetaView(
-                        titleSize: 15.0 * sc,
-                        artistSize: 13.0 * sc,
-                        titleInk: expTitleInk,
-                        artistInk: expArtistInk,
+                        titleSize: 13.5 * sc,
+                        artistSize: 12.0 * sc,
+                        titleInk: expSubTitleInk,
+                        artistInk: expSubArtistInk,
                         usePlusLighter: true,
                         usesDarkSurface: true,
                         explicitAlpha: 1.0,
@@ -2337,26 +2434,25 @@ private struct MiniPlayerMorphStage: View, Animatable {
                     .frame(width: subMetaW, alignment: .leading)
                     .opacity(Double(expSubReveal))
                     .blur(radius: expSubBlur)
-                    .offset(x: subMetaX, y: 19 * sc + expSubShiftY)
+                    .offset(x: subMetaX, y: 22 * sc + expSubShiftY)
                     .allowsHitTesting(false)
                     .id("meta-sub")
 
-                    LiveWaveformView(
+                    MiniPlayerActivityIndicatorView(
+                        isAutoMixing: song.isAutoMixing,
                         isPlaying: song.isPlaying,
                         isActive: isLiveActive,
                         leadingColor: Color.white.opacity(0.76),
                         trailingColor: Color.white.opacity(0.76),
-                        barCount: 6,
-                        barWidth: 2.6 * sc,
-                        barSpacing: 2.2 * sc,
-                        maxHeight: 20 * sc
+                        width: waveW,
+                        height: waveH,
+                        scale: sc,
+                        alignment: .trailing
                     )
-                    .frame(width: 28 * sc, height: 22 * sc)
                     .blendMode(.plusLighter)
-                    .frame(width: waveBox, height: waveBox)
                     .opacity(Double(expSubReveal))
                     .blur(radius: expSubBlur)
-                    .offset(x: waveX, y: 20 * sc + expSubShiftY)
+                    .offset(x: waveX, y: 30 * sc + expSubShiftY)
                     .allowsHitTesting(false)
                     .id("wave-sub")
                 }
@@ -2383,17 +2479,32 @@ private struct MiniPlayerMorphStage: View, Animatable {
                 transportBar(
                     usePlusLighter: isMostlyExpanded,
                     usesDarkSurface: usesDarkSurface,
-                    isLyricsActive: isMostlyExpanded ? (submode == .lyrics && s > 0.5) : (cL > 0.5),
+                    useGreyOnLightBackdrop: isExpandedLightBackdrop,
+                    isLyricsActive: isMostlyExpanded && (submode == .lyrics && s > 0.5),
                     isUpNextActive: isMostlyExpanded && (submode == .upNext && s > 0.5),
                     scale: sc
                 )
-                .frame(width: cardW - 32 * sc, height: 38 * sc)
+                .frame(width: cardW - 32 * sc, height: 44 * sc)
                 .opacity(controlsAlpha)
                 .scaleEffect(controlsScale)
                 .allowsHitTesting(controlsAlpha > 0.6 && !isStashed)
                 .offset(x: 16 * sc, y: transportY)
             }
             .frame(width: cardW, height: cardH, alignment: .topLeading)
+            .zIndex(2.0)
+
+            // LAYER 3: Subtle Top-Lit Apple Widget Glass Rim (zero distortion, tunable intensity, identical focused or unfocused)
+            if t12 > 0.01 && droplet.miniPlayerRimIntensity > 0.001 {
+                AppleWidgetGlassRimOverlay(
+                    cornerRadius: radius,
+                    isLightBackdrop: isExpandedLightBackdrop,
+                    intensity: droplet.miniPlayerRimIntensity
+                )
+                .frame(width: cardW, height: cardH)
+                .opacity(Double(t12))
+                .allowsHitTesting(false)
+                .zIndex(3.0)
+            }
         }
         .frame(width: cardW, height: cardH, alignment: .topLeading)
         .clipShape(cardShape)
@@ -2420,9 +2531,11 @@ private struct MiniPlayerMorphStage: View, Animatable {
         artistInk: Color,
         usePlusLighter: Bool,
         usesDarkSurface: Bool,
+        useGreyOnLightBackdrop: Bool = false,
         explicitAlpha: Double,
         scale sc: CGFloat
     ) -> some View {
+        let effectivePlusLighter = usePlusLighter && !useGreyOnLightBackdrop
         VStack(alignment: .leading, spacing: 2 * sc) {
             HStack(spacing: 5 * sc) {
                 Text(song.hasTrack ? song.title : "Nothing Playing")
@@ -2432,15 +2545,20 @@ private struct MiniPlayerMorphStage: View, Animatable {
                     .truncationMode(.tail)
 
                 if explicitAlpha > 0.02 && song.hasTrack && song.isExplicit {
-                    ExplicitBadgeView(usePlusLighter: usePlusLighter, usesDarkSurface: usesDarkSurface, scale: sc)
-                        .opacity(explicitAlpha)
+                    ExplicitBadgeView(
+                        usePlusLighter: effectivePlusLighter,
+                        usesDarkSurface: usesDarkSurface,
+                        useGreyOnLightBackdrop: useGreyOnLightBackdrop,
+                        scale: sc
+                    )
+                    .opacity(explicitAlpha)
                 }
             }
 
             Text(song.hasTrack ? (song.artist.isEmpty ? "Unknown Artist" : song.artist) : "Apple Music · Spotify · Kaset")
-                .font(.system(size: artistSize, weight: .medium))
+                .font(.system(size: artistSize, weight: .regular))
                 .foregroundStyle(artistInk)
-                .blendMode(usePlusLighter ? .plusLighter : .normal)
+                .blendMode(effectivePlusLighter ? .plusLighter : .normal)
                 .lineLimit(1)
                 .truncationMode(.tail)
         }
@@ -2480,6 +2598,12 @@ private struct MiniPlayerMorphStage: View, Animatable {
                 droplet.miniPlayerAlwaysOnTopBinding.wrappedValue.toggle()
             },
             DropletLiquidMenuItem(
+                title: "Mini player settings",
+                systemImage: "gearshape"
+            ) {
+                droplet.openSettings(tab: .miniPlayer)
+            },
+            DropletLiquidMenuItem(
                 title: "Close mini player",
                 systemImage: "xmark.circle",
                 beginsGroup: true
@@ -2495,12 +2619,16 @@ private struct MiniPlayerMorphStage: View, Animatable {
     private func transportBar(
         usePlusLighter: Bool,
         usesDarkSurface: Bool,
+        useGreyOnLightBackdrop: Bool = false,
         isLyricsActive: Bool,
         isUpNextActive: Bool,
         scale sc: CGFloat
     ) -> some View {
-        let onDark = usePlusLighter || usesDarkSurface || colorScheme == .dark
-        let primaryInk: Color = onDark ? .white : .black
+        let effectivePlusLighter = usePlusLighter && !useGreyOnLightBackdrop
+        let onDark = effectivePlusLighter || usesDarkSurface || colorScheme == .dark
+        let primaryInk: Color = useGreyOnLightBackdrop
+            ? Color(red: 0.26, green: 0.26, blue: 0.29).opacity(0.82)
+            : (onDark ? .white : .black)
 
         HStack(spacing: 0) {
             MiniPlayerSideSlotButton(
@@ -2512,8 +2640,10 @@ private struct MiniPlayerMorphStage: View, Animatable {
                 isLyricsActive: isLyricsActive,
                 isUpNextActive: isUpNextActive,
                 isPopOutOpen: droplet.isPopOutOpen,
-                usePlusLighter: usePlusLighter,
+                usePlusLighter: effectivePlusLighter,
                 usesDarkSurface: usesDarkSurface,
+                useGreyOnLightBackdrop: useGreyOnLightBackdrop,
+                horizontalAlignment: .leading,
                 scale: sc
             ) { action in
                 controller?.performSideAction(action)
@@ -2528,8 +2658,9 @@ private struct MiniPlayerMorphStage: View, Animatable {
                 hitSize: 36 * sc,
                 foreground: primaryInk,
                 usePlusLighter: false,
-                highlightUsesPlusLighter: usePlusLighter,
+                highlightUsesPlusLighter: effectivePlusLighter,
                 usesDarkSurface: usesDarkSurface,
+                useGreyOnLightBackdrop: useGreyOnLightBackdrop,
                 isDisabled: !song.hasTrack,
                 helpText: "Previous"
             ) {
@@ -2540,13 +2671,14 @@ private struct MiniPlayerMorphStage: View, Animatable {
 
             MiniPlayerGlyphButton(
                 systemImage: song.isPlaying ? "pause.fill" : "play.fill",
-                fontSize: 28 * sc,
+                fontSize: 32 * sc,
                 weight: .bold,
-                hitSize: 40 * sc,
+                hitSize: 44 * sc,
                 foreground: primaryInk,
                 usePlusLighter: false,
-                highlightUsesPlusLighter: usePlusLighter,
+                highlightUsesPlusLighter: effectivePlusLighter,
                 usesDarkSurface: usesDarkSurface,
+                useGreyOnLightBackdrop: useGreyOnLightBackdrop,
                 isDisabled: !song.hasTrack,
                 helpText: song.isPlaying ? "Pause" : "Play"
             ) {
@@ -2562,8 +2694,9 @@ private struct MiniPlayerMorphStage: View, Animatable {
                 hitSize: 36 * sc,
                 foreground: primaryInk,
                 usePlusLighter: false,
-                highlightUsesPlusLighter: usePlusLighter,
+                highlightUsesPlusLighter: effectivePlusLighter,
                 usesDarkSurface: usesDarkSurface,
+                useGreyOnLightBackdrop: useGreyOnLightBackdrop,
                 isDisabled: !song.hasTrack,
                 helpText: "Next"
             ) {
@@ -2581,8 +2714,10 @@ private struct MiniPlayerMorphStage: View, Animatable {
                 isLyricsActive: isLyricsActive,
                 isUpNextActive: isUpNextActive,
                 isPopOutOpen: droplet.isPopOutOpen,
-                usePlusLighter: usePlusLighter,
+                usePlusLighter: effectivePlusLighter,
                 usesDarkSurface: usesDarkSurface,
+                useGreyOnLightBackdrop: useGreyOnLightBackdrop,
+                horizontalAlignment: .trailing,
                 scale: sc
             ) { action in
                 controller?.performSideAction(action)

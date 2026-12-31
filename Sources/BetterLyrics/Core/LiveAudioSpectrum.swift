@@ -46,20 +46,22 @@ final class LiveAudioSpectrumTap: @unchecked Sendable {
     private var imagPart: [Float]
     private var magnitudes: [Float]
     private var lastFFTTime: CFTimeInterval = 0
-    private var runningPeakDB: Float = -18.0
+    private var runningPeakDB: Float = -24.0
+    private var bandAvgDB: [Float]
+    private var prevBandDB: [Float]
 
     // 6 musically balanced logarithmic frequency band edges (Hz)
     private static let bandEdgesHz: [(Double, Double)] = [
-        (45, 130),      // Sub-bass / kick
-        (130, 320),     // Bass / warmth
-        (320, 820),     // Low-mid / body
-        (820, 2000),    // Mid / vocals
-        (2000, 4800),   // High-mid / presence
-        (4800, 13500),  // Treble / air
+        (50, 150),      // Sub-bass / kick punch
+        (150, 380),     // Bass / groove
+        (380, 950),     // Low-mid / body
+        (950, 2300),    // Mid / lead vocals
+        (2300, 5400),   // High-mid / snare & presence
+        (5400, 13000),  // Treble / hi-hats & air
     ]
-    // Perceptual high-frequency compensation + subtle Apple outer-bar taper
-    private static let bandGains: [Float] = [0.76, 0.94, 1.08, 1.24, 1.46, 1.65]
-    private static let outerTaper: [Float] = [0.84, 0.96, 1.00, 1.00, 0.96, 0.86]
+    // Pink-noise perceptual tilt compensation + Apple's iconic center-peaked arch silhouette
+    private static let bandGains: [Float] = [0.92, 1.18, 1.48, 1.88, 2.38, 2.95]
+    private static let archEnvelope: [Float] = [0.60, 0.85, 1.00, 1.00, 0.85, 0.60]
 
     private init() {
         ringBuffer = [Float](repeating: 0, count: fftSize)
@@ -68,6 +70,8 @@ final class LiveAudioSpectrumTap: @unchecked Sendable {
         realPart = [Float](repeating: 0, count: halfN)
         imagPart = [Float](repeating: 0, count: halfN)
         magnitudes = [Float](repeating: 0, count: halfN)
+        bandAvgDB = [Float](repeating: -42.0, count: Self.bandCount)
+        prevBandDB = [Float](repeating: -65.0, count: Self.bandCount)
         vDSP_hann_window(&hannWindow, vDSP_Length(fftSize), Int32(vDSP_HANN_NORM))
         fftSetup = vDSP_create_fftsetup(log2n, FFTRadix(kFFTRadix2))
     }
@@ -229,7 +233,11 @@ final class LiveAudioSpectrumTap: @unchecked Sendable {
         ioProcID = validIOProc
         isTapRunning = true
         ringWriteIndex = 0
-        runningPeakDB = -18.0
+        runningPeakDB = -24.0
+        for i in 0..<Self.bandCount {
+            bandAvgDB[i] = -42.0
+            prevBandDB[i] = -65.0
+        }
         for i in 0..<fftSize { ringBuffer[i] = 0 }
         setTapUnavailable(false)
     }
@@ -340,7 +348,8 @@ final class LiveAudioSpectrumTap: @unchecked Sendable {
         // Fast silence gate before FFT: check peak time-domain amplitude.
         var timePeak: Float = 0
         vDSP_maxmgv(windowed, 1, &timePeak, vDSP_Length(fftSize))
-        if timePeak < 0.0008 {
+        if timePeak < 0.00035 {
+            for i in 0..<Self.bandCount { prevBandDB[i] = -65.0 }
             stateLock.lock()
             for i in 0..<Self.bandCount { levels[i] = 0 }
             lastAudioTimestamp = now
@@ -378,31 +387,47 @@ final class LiveAudioSpectrumTap: @unchecked Sendable {
             let loBin = max(1, Int((lowHz / binHz).rounded(.down)))
             let hiBin = min(halfN - 1, max(loBin, Int((highHz / binHz).rounded(.up))))
             var sumMag: Float = 0
+            var maxMag: Float = 0
             for bin in loBin...hiBin {
-                sumMag += magnitudes[bin]
+                let m = magnitudes[bin]
+                sumMag += m
+                if m > maxMag { maxMag = m }
             }
             let avgPower = (sumMag / Float(hiBin - loBin + 1)) * invScale
-            let rms = sqrt(max(1e-12, avgPower)) * Self.bandGains[b]
+            let peakPower = maxMag * invScale
+            let effectivePower = avgPower * 0.55 + peakPower * 0.45
+            let rms = sqrt(max(1e-12, effectivePower)) * Self.bandGains[b]
             let db = 20.0 * log10(rms)
             bandDBs[b] = db
             if db > frameMaxDB { frameMaxDB = db }
         }
 
-        // Gently adapt reference ceiling so quiet acoustic songs and loud masters both dance cleanly.
+        // Track live loudness ceiling freely (from quiet acoustic passages up to loud masters)
+        // so bars never flat-top together while preserving crisp inter-band movement.
         if frameMaxDB > runningPeakDB {
-            runningPeakDB = runningPeakDB * 0.72 + frameMaxDB * 0.28
+            runningPeakDB = runningPeakDB * 0.65 + frameMaxDB * 0.35
         } else {
-            runningPeakDB = max(-34.0, runningPeakDB - 0.08)
+            runningPeakDB = max(-44.0, runningPeakDB - 0.14)
         }
-        let ceilingDB = min(-8.0, max(-32.0, runningPeakDB + 2.0))
-        let floorDB = min(ceilingDB - 26.0, -54.0)
+        let ceilingDB = runningPeakDB + 2.0
+        let floorDB = ceilingDB - 30.0
         let span = max(18.0, ceilingDB - floorDB)
 
         var nextLevels = [Float](repeating: 0, count: Self.bandCount)
         for b in 0..<Self.bandCount {
-            let norm = max(0.0, min(1.0, (bandDBs[b] - floorDB) / span))
-            let shaped = powf(norm, 1.25) * Self.outerTaper[b]
-            nextLevels[b] = shaped < 0.03 ? 0 : shaped
+            let db = bandDBs[b]
+            bandAvgDB[b] = bandAvgDB[b] * 0.965 + db * 0.035
+            let fluxDB = max(0.0, db - prevBandDB[b])
+            prevBandDB[b] = db
+
+            let globalNorm = max(0.0, min(1.0, (db - floorDB) / span))
+            let localContrast = max(0.0, min(1.0, (db - (bandAvgDB[b] - 9.0)) / 18.0))
+            let transientBoost = min(0.32, fluxDB * 0.042)
+
+            let combined = globalNorm * 0.56 + localContrast * 0.34 + transientBoost
+            let softKnee = 1.0 - expf(-2.15 * max(0.0, combined))
+            let shaped = min(1.0, softKnee * 1.12) * Self.archEnvelope[b]
+            nextLevels[b] = shaped < 0.02 ? 0 : shaped
         }
 
         stateLock.lock()

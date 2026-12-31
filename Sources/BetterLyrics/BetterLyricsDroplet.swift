@@ -15,6 +15,13 @@ public final class BetterLyricsPrincipal: NSObject, DropletPrincipal {
     @MainActor public func makeDroplet() -> AnyObject { BetterLyricsDroplet() }
 }
 
+/// Settings pane tab identifiers so surfaces can deep-link straight to their own settings section.
+public enum BetterLyricsSettingsTab: String, Hashable, CaseIterable, Sendable {
+    case general
+    case popOut
+    case miniPlayer
+}
+
 /// Better Lyrics — expanded multi-line word-synced lyrics for Droppy's shelf and a pop-out window.
 @MainActor
 public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
@@ -26,13 +33,34 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
 
     private static let holdShelfPrefKey = "holdShelfWhilePlaying"
     private static let lyricFontWeightPrefKey = "lyricFontWeight"
+    private static let bgLyricFontScalePrefKey = "bgLyricFontScale"
+    private static let popOutLyricFontSizePrefKey = "popOutLyricFontSize"
+    private static let miniPlayerLyricFontSizePrefKey = "miniPlayerLyricFontSize"
     private static let popOutFloatPrefKey = "popOutAlwaysOnTop"
     static let popOutWasOpenPrefKey = "popout.wasOpen"
     static let popOutFramePrefKey = "popout.frame"
     private static let droppyThinTimelinePrefKey = "mediaWidgetThinTimeline" as CFString
 
+    private static let dotsDot1SizePrefKey = "instrumentalDots.dot1Size"
+    private static let dotsDot2SizePrefKey = "instrumentalDots.dot2Size"
+    private static let dotsDot3SizePrefKey = "instrumentalDots.dot3Size"
+    private static let dotsSpacingPrefKey = "instrumentalDots.spacing"
+    private static let dotsVerticalPaddingPrefKey = "instrumentalDots.verticalPadding"
+    private static let dotsLeadingPaddingPrefKey = "instrumentalDots.leadingPadding"
+    private static let dotsPulseSpeedPrefKey = "instrumentalDots.pulseSpeed"
+    private static let dotsPulseIntensityPrefKey = "instrumentalDots.pulseIntensity"
+
+    private static let wordWaveEnabledPrefKey = "wordWave.enabled"
+    private static let wordWaveGlowIntensityPrefKey = "wordWave.glowIntensity"
+    private static let wordWaveHeightPrefKey = "wordWave.height"
+    private static let wordWaveScalePrefKey = "wordWave.scale"
+    private static let wordWaveMinDurationPrefKey = "wordWave.minDuration"
+
     private static let miniPlayerFloatPrefKey = "miniPlayerAlwaysOnTop"
     private static let miniPlayerScalePrefKey = "miniPlayerScale"
+    private static let miniPlayerBgSaturationPrefKey = "miniPlayer.bgSaturation"
+    private static let miniPlayerBgDarknessPrefKey = "miniPlayer.bgDarkness"
+    private static let miniPlayerRimIntensityPrefKey = "miniPlayer.rimIntensity"
     private static let miniPlayerLeftActionPrefKey = "miniPlayer.leftAction"
     private static let miniPlayerLeftAltActionPrefKey = "miniPlayer.leftAltAction"
     private static let miniPlayerRightActionPrefKey = "miniPlayer.rightAction"
@@ -59,12 +87,17 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
     @Published public private(set) var isShelfCollapsed = false
     /// Mirrors Droppy's own "Thinner progress bar" setting (`mediaWidgetThinTimeline`).
     @Published public private(set) var useThinProgressBar = false
+    /// Active tab in Better Lyrics' Settings pane (supports deep-linking directly from Mini Player).
+    @Published var selectedSettingsTab: BetterLyricsSettingsTab? = .general
 
     // MARK: - Lifecycle
 
     public func activate(host: DropletHost) throws {
         self.host = host
         controller.song.lyricFontWeight = lyricFontWeight
+        controller.song.bgLyricFontScale = bgLyricFontScale
+        controller.song.instrumentalDotsConfig = instrumentalDotsConfig
+        controller.song.wordWaveConfig = wordWaveConfig
         syncDroppyHostPreferences()
 
         let popOut = PopOutLyricsWindowController(droplet: self)
@@ -103,6 +136,25 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
                 self.objectWillChange.send()
                 return
             }
+            if key == Self.bgLyricFontScalePrefKey {
+                self.controller.song.bgLyricFontScale = self.bgLyricFontScale
+                self.objectWillChange.send()
+                return
+            }
+            if key == Self.popOutLyricFontSizePrefKey || key == Self.miniPlayerLyricFontSizePrefKey {
+                self.objectWillChange.send()
+                return
+            }
+            if key.hasPrefix("instrumentalDots.") {
+                self.controller.song.instrumentalDotsConfig = self.instrumentalDotsConfig
+                self.objectWillChange.send()
+                return
+            }
+            if key.hasPrefix("wordWave.") {
+                self.controller.song.wordWaveConfig = self.wordWaveConfig
+                self.objectWillChange.send()
+                return
+            }
             if key == Self.popOutFloatPrefKey {
                 self.popOutController?.updateFloatingPreference(self.popOutAlwaysOnTop)
                 self.objectWillChange.send()
@@ -121,7 +173,10 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
             if key == Self.miniPlayerLeftActionPrefKey
                 || key == Self.miniPlayerLeftAltActionPrefKey
                 || key == Self.miniPlayerRightActionPrefKey
-                || key == Self.miniPlayerRightAltActionPrefKey {
+                || key == Self.miniPlayerRightAltActionPrefKey
+                || key == Self.miniPlayerBgSaturationPrefKey
+                || key == Self.miniPlayerBgDarknessPrefKey
+                || key == Self.miniPlayerRimIntensityPrefKey {
                 self.objectWillChange.send()
                 return
             }
@@ -269,7 +324,10 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
         return holdShelfWhilePlaying && isPlaying
     }
 
-    func openSettings() {
+    func openSettings(tab: BetterLyricsSettingsTab? = nil) {
+        if let tab {
+            selectedSettingsTab = tab
+        }
         _ = host?.workspace.openSettings()
     }
 
@@ -319,6 +377,167 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
         )
     }
 
+    /// Relative scale for smaller background vocal lyrics (`0.50 ... 1.00`, default `0.70`).
+    var bgLyricFontScale: CGFloat {
+        let raw = host?.preferences.value(forKey: Self.bgLyricFontScalePrefKey, default: 0.70) ?? 0.70
+        return CGFloat(min(1.00, max(0.50, raw)))
+    }
+
+    var bgLyricFontScalePercentBinding: Binding<Double> {
+        Binding(
+            get: { Double(self.bgLyricFontScale * 100.0).rounded() },
+            set: { newPct in
+                let clamped = min(100.0, max(50.0, newPct.rounded())) / 100.0
+                self.host?.preferences.setValue(clamped, forKey: Self.bgLyricFontScalePrefKey)
+            }
+        )
+    }
+
+    var popOutLyricFontSize: CGFloat {
+        let raw = host?.preferences.value(forKey: Self.popOutLyricFontSizePrefKey, default: Double(LyricsLayout.fontSize))
+            ?? Double(LyricsLayout.fontSize)
+        return CGFloat(min(32.0, max(12.0, raw.rounded())))
+    }
+
+    var popOutLyricFontSizeSliderBinding: Binding<Double> {
+        Binding(
+            get: { Double(self.popOutLyricFontSize) },
+            set: { newVal in
+                let clamped = min(32.0, max(12.0, newVal.rounded()))
+                self.host?.preferences.setValue(clamped, forKey: Self.popOutLyricFontSizePrefKey)
+            }
+        )
+    }
+
+    var miniPlayerLyricFontSize: CGFloat {
+        let raw = host?.preferences.value(forKey: Self.miniPlayerLyricFontSizePrefKey, default: 22.0) ?? 22.0
+        return CGFloat(min(32.0, max(12.0, raw.rounded())))
+    }
+
+    var miniPlayerLyricFontSizeSliderBinding: Binding<Double> {
+        Binding(
+            get: { Double(self.miniPlayerLyricFontSize) },
+            set: { newVal in
+                let clamped = min(32.0, max(12.0, newVal.rounded()))
+                self.host?.preferences.setValue(clamped, forKey: Self.miniPlayerLyricFontSizePrefKey)
+            }
+        )
+    }
+
+    var instrumentalDotsConfig: InstrumentalDotsConfig {
+        var cfg = InstrumentalDotsConfig()
+        cfg.dot1Size = CGFloat(min(16.0, max(4.0, host?.preferences.value(forKey: Self.dotsDot1SizePrefKey, default: 8.0) ?? 8.0)))
+        cfg.dot2Size = CGFloat(min(16.0, max(4.0, host?.preferences.value(forKey: Self.dotsDot2SizePrefKey, default: 8.0) ?? 8.0)))
+        cfg.dot3Size = CGFloat(min(16.0, max(4.0, host?.preferences.value(forKey: Self.dotsDot3SizePrefKey, default: 8.0) ?? 8.0)))
+        cfg.spacing = CGFloat(min(18.0, max(2.0, host?.preferences.value(forKey: Self.dotsSpacingPrefKey, default: 6.0) ?? 6.0)))
+        cfg.verticalPadding = CGFloat(min(28.0, max(0.0, host?.preferences.value(forKey: Self.dotsVerticalPaddingPrefKey, default: 0.0) ?? 0.0)))
+        cfg.leadingPadding = CGFloat(min(24.0, max(0.0, host?.preferences.value(forKey: Self.dotsLeadingPaddingPrefKey, default: 0.0) ?? 0.0)))
+        cfg.pulseSpeed = min(3.0, max(0.2, host?.preferences.value(forKey: Self.dotsPulseSpeedPrefKey, default: 0.8) ?? 0.8))
+        cfg.pulseIntensity = min(0.50, max(0.0, host?.preferences.value(forKey: Self.dotsPulseIntensityPrefKey, default: 0.14) ?? 0.14))
+        return cfg
+    }
+
+    var dotsDot1SizeBinding: Binding<Double> {
+        Binding(
+            get: { Double(self.instrumentalDotsConfig.dot1Size) },
+            set: { self.host?.preferences.setValue(min(16.0, max(4.0, ($0 * 2).rounded() / 2)), forKey: Self.dotsDot1SizePrefKey) }
+        )
+    }
+
+    var dotsDot2SizeBinding: Binding<Double> {
+        Binding(
+            get: { Double(self.instrumentalDotsConfig.dot2Size) },
+            set: { self.host?.preferences.setValue(min(16.0, max(4.0, ($0 * 2).rounded() / 2)), forKey: Self.dotsDot2SizePrefKey) }
+        )
+    }
+
+    var dotsDot3SizeBinding: Binding<Double> {
+        Binding(
+            get: { Double(self.instrumentalDotsConfig.dot3Size) },
+            set: { self.host?.preferences.setValue(min(16.0, max(4.0, ($0 * 2).rounded() / 2)), forKey: Self.dotsDot3SizePrefKey) }
+        )
+    }
+
+    var dotsSpacingBinding: Binding<Double> {
+        Binding(
+            get: { Double(self.instrumentalDotsConfig.spacing) },
+            set: { self.host?.preferences.setValue(min(18.0, max(2.0, ($0 * 2).rounded() / 2)), forKey: Self.dotsSpacingPrefKey) }
+        )
+    }
+
+    var dotsVerticalPaddingBinding: Binding<Double> {
+        Binding(
+            get: { Double(self.instrumentalDotsConfig.verticalPadding) },
+            set: { self.host?.preferences.setValue(min(28.0, max(0.0, $0.rounded())), forKey: Self.dotsVerticalPaddingPrefKey) }
+        )
+    }
+
+    var dotsLeadingPaddingBinding: Binding<Double> {
+        Binding(
+            get: { Double(self.instrumentalDotsConfig.leadingPadding) },
+            set: { self.host?.preferences.setValue(min(24.0, max(0.0, $0.rounded())), forKey: Self.dotsLeadingPaddingPrefKey) }
+        )
+    }
+
+    var dotsPulseSpeedBinding: Binding<Double> {
+        Binding(
+            get: { self.instrumentalDotsConfig.pulseSpeed },
+            set: { self.host?.preferences.setValue(min(3.0, max(0.2, ($0 * 10).rounded() / 10)), forKey: Self.dotsPulseSpeedPrefKey) }
+        )
+    }
+
+    var dotsPulseIntensityPercentBinding: Binding<Double> {
+        Binding(
+            get: { (self.instrumentalDotsConfig.pulseIntensity * 100.0).rounded() },
+            set: { self.host?.preferences.setValue(min(50.0, max(0.0, $0.rounded())) / 100.0, forKey: Self.dotsPulseIntensityPrefKey) }
+        )
+    }
+
+    var wordWaveConfig: LyricWordWaveConfig {
+        var cfg = LyricWordWaveConfig()
+        cfg.enabled = host?.preferences.value(forKey: Self.wordWaveEnabledPrefKey, default: true) ?? true
+        cfg.glowIntensity = min(1.0, max(0.0, host?.preferences.value(forKey: Self.wordWaveGlowIntensityPrefKey, default: 0.45) ?? 0.45))
+        cfg.waveHeight = CGFloat(min(8.0, max(0.0, host?.preferences.value(forKey: Self.wordWaveHeightPrefKey, default: 3.5) ?? 3.5)))
+        cfg.waveScale = CGFloat(min(0.12, max(0.0, host?.preferences.value(forKey: Self.wordWaveScalePrefKey, default: 0.04) ?? 0.04)))
+        cfg.minDuration = min(2.0, max(0.5, host?.preferences.value(forKey: Self.wordWaveMinDurationPrefKey, default: 0.80) ?? 0.80))
+        return cfg
+    }
+
+    var wordWaveEnabledBinding: Binding<Bool> {
+        Binding(
+            get: { self.wordWaveConfig.enabled },
+            set: { self.host?.preferences.setValue($0, forKey: Self.wordWaveEnabledPrefKey) }
+        )
+    }
+
+    var wordWaveGlowIntensityPercentBinding: Binding<Double> {
+        Binding(
+            get: { (self.wordWaveConfig.glowIntensity * 100.0).rounded() },
+            set: { self.host?.preferences.setValue(min(100.0, max(0.0, $0.rounded())) / 100.0, forKey: Self.wordWaveGlowIntensityPrefKey) }
+        )
+    }
+
+    var wordWaveHeightBinding: Binding<Double> {
+        Binding(
+            get: { Double(self.wordWaveConfig.waveHeight) },
+            set: { self.host?.preferences.setValue(min(8.0, max(0.0, ($0 * 2).rounded() / 2)), forKey: Self.wordWaveHeightPrefKey) }
+        )
+    }
+
+    var wordWaveScalePercentBinding: Binding<Double> {
+        Binding(
+            get: { Double(self.wordWaveConfig.waveScale * 100.0).rounded() },
+            set: { self.host?.preferences.setValue(min(12.0, max(0.0, $0.rounded())) / 100.0, forKey: Self.wordWaveScalePrefKey) }
+        )
+    }
+
+    var wordWaveMinDurationBinding: Binding<Double> {
+        Binding(
+            get: { self.wordWaveConfig.minDuration },
+            set: { self.host?.preferences.setValue(min(2.0, max(0.5, ($0 * 10).rounded() / 10)), forKey: Self.wordWaveMinDurationPrefKey) }
+        )
+    }
+
     var holdShelfWhilePlaying: Bool {
         host?.preferences.value(forKey: Self.holdShelfPrefKey, default: false) ?? false
     }
@@ -364,6 +583,54 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
             set: { newPct in
                 let clamped = min(135.0, max(75.0, newPct)) / 100.0
                 self.host?.preferences.setValue(clamped, forKey: Self.miniPlayerScalePrefKey)
+            }
+        )
+    }
+
+    /// Saturation multiplier for the Mini Player's waveform-color Expanded background (`0.0 ... 1.80`, default `1.0`).
+    var miniPlayerBgSaturation: Double {
+        let raw = host?.preferences.value(forKey: Self.miniPlayerBgSaturationPrefKey, default: 1.0) ?? 1.0
+        return min(1.80, max(0.0, raw))
+    }
+
+    var miniPlayerBgSaturationPercentBinding: Binding<Double> {
+        Binding(
+            get: { (self.miniPlayerBgSaturation * 100.0).rounded() },
+            set: { newPct in
+                let clamped = min(180.0, max(0.0, newPct.rounded())) / 100.0
+                self.host?.preferences.setValue(clamped, forKey: Self.miniPlayerBgSaturationPrefKey)
+            }
+        )
+    }
+
+    /// Darkness factor for the Mini Player's waveform-color Expanded background (`0.0 ... 0.90`, default `0.35`).
+    var miniPlayerBgDarkness: Double {
+        let raw = host?.preferences.value(forKey: Self.miniPlayerBgDarknessPrefKey, default: 0.35) ?? 0.35
+        return min(0.90, max(0.0, raw))
+    }
+
+    var miniPlayerBgDarknessPercentBinding: Binding<Double> {
+        Binding(
+            get: { (self.miniPlayerBgDarkness * 100.0).rounded() },
+            set: { newPct in
+                let clamped = min(90.0, max(0.0, newPct.rounded())) / 100.0
+                self.host?.preferences.setValue(clamped, forKey: Self.miniPlayerBgDarknessPrefKey)
+            }
+        )
+    }
+
+    /// Opacity intensity for the Expanded Mini Player's top-lit rim highlight (`0.0 ... 1.0`, default `0.45`).
+    var miniPlayerRimIntensity: Double {
+        let raw = host?.preferences.value(forKey: Self.miniPlayerRimIntensityPrefKey, default: 0.45) ?? 0.45
+        return min(1.0, max(0.0, raw))
+    }
+
+    var miniPlayerRimIntensityPercentBinding: Binding<Double> {
+        Binding(
+            get: { (self.miniPlayerRimIntensity * 100.0).rounded() },
+            set: { newPct in
+                let clamped = min(100.0, max(0.0, newPct.rounded())) / 100.0
+                self.host?.preferences.setValue(clamped, forKey: Self.miniPlayerRimIntensityPrefKey)
             }
         )
     }
@@ -472,10 +739,15 @@ extension BetterLyricsDroplet: SettingsPaneProviding {
         [
             SettingsSearchEntry(title: "Keep shelf open while playing", keywords: ["lyrics", "shelf", "hold", "pin"]),
             SettingsSearchEntry(title: "Lyric font boldness", keywords: ["lyrics", "font", "bold", "weight", "thickness", "slider"]),
+            SettingsSearchEntry(title: "Background lyric size", keywords: ["lyrics", "background", "smaller", "vocal", "size", "scale", "slider"]),
+            SettingsSearchEntry(title: "Instrumental dots", keywords: ["lyrics", "instrumental", "dots", "padding", "spacing", "pulse", "speed", "intensity"]),
+            SettingsSearchEntry(title: "Pop-out lyric font size", keywords: ["pop out", "lyrics", "font", "size", "pt", "slider"]),
             SettingsSearchEntry(title: "Float pop-out window on top", keywords: ["lyrics", "window", "pop out", "float"]),
             SettingsSearchEntry(title: "Mini player", keywords: ["mini player", "player", "artwork", "controls", "up next", "waveform"]),
+            SettingsSearchEntry(title: "Mini player lyric font size", keywords: ["mini player", "lyrics", "font", "size", "pt", "slider"]),
             SettingsSearchEntry(title: "Float mini player on top", keywords: ["mini player", "float", "pin", "always on top"]),
             SettingsSearchEntry(title: "Mini player size", keywords: ["mini player", "size", "scale", "slider"]),
+            SettingsSearchEntry(title: "Mini player background", keywords: ["mini player", "background", "saturation", "darkness", "color", "waveform"]),
             SettingsSearchEntry(title: "Mini player buttons", keywords: ["mini player", "buttons", "side", "favorite", "up next", "lyrics", "customize"]),
             SettingsSearchEntry(title: "Sources", keywords: ["apple music", "spotify", "kaset", "kasetplus", "lyrics"]),
             SettingsSearchEntry(title: "Credits", keywords: ["unison", "better lyrics", "lyricsplus", "lrclib", "providers", "attribution"]),

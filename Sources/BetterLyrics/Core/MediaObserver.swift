@@ -41,6 +41,12 @@ enum AppleEventsMediaBridge {
         let isAd: Bool?
         let position: Double?
         let likeStatus: String?
+        let shuffle: Bool?
+        let isShuffling: Bool?
+        let shuffleEnabled: Bool?
+        let shuffleMode: String?
+        let repeatMode: String?
+        let `repeat`: String?
     }
 
     private struct KasetQueueRawItem: Decodable {
@@ -79,9 +85,16 @@ enum AppleEventsMediaBridge {
     private static let propDuration: OSType = fourCC("pDur")
     private static let propIndex: OSType = fourCC("pidx")
     private static let propFavorited: OSType = fourCC("pLov")
+    private static let propMusicShuffleEnabled: OSType = fourCC("pShE")
+    private static let propMusicSongRepeat: OSType = fourCC("pRpt")
+    private static let enumRepeatOff: OSType = fourCC("kRpO")
+    private static let enumRepeatAll: OSType = fourCC("kAll")
+    private static let enumRepeatOne: OSType = fourCC("kRp1")
     private static let propArtworkRawData: OSType = fourCC("pRaw")
     private static let propSpotifyArtworkURL: OSType = fourCC("aUrl")
     private static let propSpotifyStarred: OSType = fourCC("spSt")
+    private static let propSpotifyShuffling: OSType = fourCC("pShu")
+    private static let propSpotifyRepeating: OSType = fourCC("pRep")
     private static let classArtwork: OSType = fourCC("cArt")
     private static let classTrack: OSType = fourCC("cTrk")
     private static let statePlaying: OSType = fourCC("kPSP")
@@ -101,6 +114,8 @@ enum AppleEventsMediaBridge {
     private static let kasetNextEventID: OSType = fourCC("next")
     private static let kasetPrevEventID: OSType = fourCC("prev")
     private static let kasetLikeEventID: OSType = fourCC("like")
+    private static let kasetShuffleEventID: OSType = fourCC("shuf")
+    private static let kasetRepeatEventID: OSType = fourCC("repe")
     private static let kasetGetQueueEventID: OSType = fourCC("gque")
     private static let kasetPlayIndexEventID: OSType = fourCC("plix")
     private static let kasetRemoveQueueEventID: OSType = fourCC("remq")
@@ -239,6 +254,118 @@ enum AppleEventsMediaBridge {
                     }
                 case .spotify:
                     continuation.resume(returning: currentlyLiked)
+                }
+            }
+        }
+    }
+
+    static func toggleShuffle(source: MediaSourceApp, pid: pid_t?, currentlyShuffling: Bool) async -> Bool {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                let target = pid.map { NSAppleEventDescriptor(processIdentifier: $0) }
+                    ?? NSAppleEventDescriptor(bundleIdentifier: source.bundleIdentifier)
+                let nextVal = !currentlyShuffling
+                switch source {
+                case .kaset, .kasetPlus:
+                    let event = NSAppleEventDescriptor.appleEvent(
+                        withEventClass: kasetEventClass,
+                        eventID: kasetShuffleEventID,
+                        targetDescriptor: target,
+                        returnID: AEReturnID(kAutoGenerateReturnID),
+                        transactionID: AETransactionID(kAnyTransactionID)
+                    )
+                    _ = try? event.sendEvent(options: [.waitForReply, .neverInteract], timeout: aeTimeout)
+                    continuation.resume(returning: nextVal)
+                case .music, .spotify:
+                    let code = (source == .music) ? propMusicShuffleEnabled : propSpotifyShuffling
+                    let spec = propertySpecifier(code: code, container: .null())
+                    let event = NSAppleEventDescriptor.appleEvent(
+                        withEventClass: AEEventClass(kAECoreSuite),
+                        eventID: AEEventID(kAESetData),
+                        targetDescriptor: target,
+                        returnID: AEReturnID(kAutoGenerateReturnID),
+                        transactionID: AETransactionID(kAnyTransactionID)
+                    )
+                    event.setParam(spec, forKeyword: AEKeyword(keyDirectObject))
+                    event.setParam(NSAppleEventDescriptor(boolean: nextVal), forKeyword: AEKeyword(keyAEData))
+                    if let reply = try? event.sendEvent(options: [.waitForReply, .neverInteract], timeout: aeTimeout),
+                       (reply.forKeyword(AEKeyword(keyErrorNumber))?.int32Value ?? 0) == 0 {
+                        continuation.resume(returning: nextVal)
+                    } else {
+                        continuation.resume(returning: currentlyShuffling)
+                    }
+                }
+            }
+        }
+    }
+
+    static func cycleRepeat(source: MediaSourceApp, pid: pid_t?, currentMode: PlaybackRepeatMode) async -> PlaybackRepeatMode {
+        let nextMode: PlaybackRepeatMode
+        switch source {
+        case .spotify:
+            nextMode = (currentMode == .off) ? .all : .off
+        case .music, .kaset, .kasetPlus:
+            switch currentMode {
+            case .off: nextMode = .all
+            case .all: nextMode = .one
+            case .one: nextMode = .off
+            }
+        }
+        return await withCheckedContinuation { continuation in
+            queue.async {
+                let target = pid.map { NSAppleEventDescriptor(processIdentifier: $0) }
+                    ?? NSAppleEventDescriptor(bundleIdentifier: source.bundleIdentifier)
+                switch source {
+                case .kaset, .kasetPlus:
+                    let event = NSAppleEventDescriptor.appleEvent(
+                        withEventClass: kasetEventClass,
+                        eventID: kasetRepeatEventID,
+                        targetDescriptor: target,
+                        returnID: AEReturnID(kAutoGenerateReturnID),
+                        transactionID: AETransactionID(kAnyTransactionID)
+                    )
+                    _ = try? event.sendEvent(options: [.waitForReply, .neverInteract], timeout: aeTimeout)
+                    continuation.resume(returning: nextMode)
+                case .music:
+                    let spec = propertySpecifier(code: propMusicSongRepeat, container: .null())
+                    let enumCode: OSType
+                    switch nextMode {
+                    case .off: enumCode = enumRepeatOff
+                    case .all: enumCode = enumRepeatAll
+                    case .one: enumCode = enumRepeatOne
+                    }
+                    let event = NSAppleEventDescriptor.appleEvent(
+                        withEventClass: AEEventClass(kAECoreSuite),
+                        eventID: AEEventID(kAESetData),
+                        targetDescriptor: target,
+                        returnID: AEReturnID(kAutoGenerateReturnID),
+                        transactionID: AETransactionID(kAnyTransactionID)
+                    )
+                    event.setParam(spec, forKeyword: AEKeyword(keyDirectObject))
+                    event.setParam(NSAppleEventDescriptor(enumCode: enumCode), forKeyword: AEKeyword(keyAEData))
+                    if let reply = try? event.sendEvent(options: [.waitForReply, .neverInteract], timeout: aeTimeout),
+                       (reply.forKeyword(AEKeyword(keyErrorNumber))?.int32Value ?? 0) == 0 {
+                        continuation.resume(returning: nextMode)
+                    } else {
+                        continuation.resume(returning: currentMode)
+                    }
+                case .spotify:
+                    let spec = propertySpecifier(code: propSpotifyRepeating, container: .null())
+                    let event = NSAppleEventDescriptor.appleEvent(
+                        withEventClass: AEEventClass(kAECoreSuite),
+                        eventID: AEEventID(kAESetData),
+                        targetDescriptor: target,
+                        returnID: AEReturnID(kAutoGenerateReturnID),
+                        transactionID: AETransactionID(kAnyTransactionID)
+                    )
+                    event.setParam(spec, forKeyword: AEKeyword(keyDirectObject))
+                    event.setParam(NSAppleEventDescriptor(boolean: nextMode != .off), forKeyword: AEKeyword(keyAEData))
+                    if let reply = try? event.sendEvent(options: [.waitForReply, .neverInteract], timeout: aeTimeout),
+                       (reply.forKeyword(AEKeyword(keyErrorNumber))?.int32Value ?? 0) == 0 {
+                        continuation.resume(returning: nextMode)
+                    } else {
+                        continuation.resume(returning: currentMode)
+                    }
                 }
             }
         }
@@ -503,6 +630,18 @@ enum AppleEventsMediaBridge {
             let videoID = (rawVideoID?.count == 11) ? rawVideoID : nil
             let artURL = payload.currentTrack?.artworkURL ?? payload.currentTrack?.thumbnailURL
             let liked: Bool? = payload.likeStatus.map { $0.lowercased() == "liked" || $0.lowercased() == "like" }
+            let shuffling: Bool? = payload.shuffle ?? payload.isShuffling ?? payload.shuffleEnabled ?? payload.shuffleMode.map {
+                let s = $0.lowercased()
+                return s == "on" || s == "true" || s == "songs" || s == "all" || s == "smart"
+            }
+            let repeatMode: PlaybackRepeatMode? = (payload.repeatMode ?? payload.`repeat`).flatMap { raw in
+                switch raw.lowercased() {
+                case "off", "none", "false", "0": return .off
+                case "one", "single", "track", "1": return .one
+                case "all", "on", "playlist", "context", "true", "2": return .all
+                default: return nil
+                }
+            }
             return .snapshot(MediaSnapshot(
                 source: source,
                 title: title,
@@ -516,6 +655,8 @@ enum AppleEventsMediaBridge {
                 canSeek: false,
                 artworkURLString: artURL,
                 isLiked: liked,
+                isShuffling: shuffling,
+                repeatMode: repeatMode,
                 sentAt: sentAt,
                 receivedAt: receivedAt
             ))
@@ -598,6 +739,28 @@ enum AppleEventsMediaBridge {
             let receivedAt = Date.now
             let elapsed = max(0, extractDouble(from: posDesc) ?? 0)
 
+            var isShuffling: Bool?
+            var repeatMode: PlaybackRepeatMode?
+            if source == .music {
+                if let shufDesc = try? getProperty(propMusicShuffleEnabled, of: .null(), target: target) {
+                    isShuffling = shufDesc.booleanValue
+                }
+                if let rptDesc = try? getProperty(propMusicSongRepeat, of: .null(), target: target) {
+                    switch rptDesc.enumCodeValue {
+                    case enumRepeatOne: repeatMode = .one
+                    case enumRepeatAll: repeatMode = .all
+                    default: repeatMode = .off
+                    }
+                }
+            } else if source == .spotify {
+                if let shufDesc = try? getProperty(propSpotifyShuffling, of: .null(), target: target) {
+                    isShuffling = shufDesc.booleanValue
+                }
+                if let rptDesc = try? getProperty(propSpotifyRepeating, of: .null(), target: target) {
+                    repeatMode = rptDesc.booleanValue ? .all : .off
+                }
+            }
+
             return .snapshot(MediaSnapshot(
                 source: source,
                 title: title,
@@ -611,6 +774,8 @@ enum AppleEventsMediaBridge {
                 canSeek: true,
                 artworkURLString: artworkURLString,
                 isLiked: isLiked,
+                isShuffling: isShuffling,
+                repeatMode: repeatMode,
                 sentAt: sentAt,
                 receivedAt: receivedAt
             ))
@@ -708,6 +873,12 @@ public final class LyricsController {
     private var queueTask: Task<Void, Never>?
     private var loseSongWorkItem: DispatchWorkItem?
     private var recheckWorkItem: DispatchWorkItem?
+    private var autoMixWorkItem: DispatchWorkItem?
+    private var autoMixHeadUntil: Date?
+    private var lastManualSkipDate: Date?
+    private var lastKnownDuration: Double = 0
+    private var lastKnownPosition: Double = 0
+    private var lastKnownSource: MediaSourceApp?
 
     /// True while a surface that needs album artwork & metadata (e.g. Mini Player) is active.
     private var artworkConsumerTokens: Set<UUID> = []
@@ -720,6 +891,8 @@ public final class LyricsController {
     /// while Apple Music / Spotify / Kaset finish processing a button tap.
     private var optimisticPlayState: (isPlaying: Bool, until: Date)?
     private var optimisticLikeState: (isLiked: Bool, until: Date)?
+    private var optimisticShuffleState: (isShuffling: Bool, until: Date)?
+    private var optimisticRepeatState: (mode: PlaybackRepeatMode, until: Date)?
     private var clockGeneration = 0
     private var hasClockLock = false
     private var driftStreak = 0
@@ -799,6 +972,9 @@ public final class LyricsController {
         loseSongWorkItem = nil
         recheckWorkItem?.cancel()
         recheckWorkItem = nil
+        autoMixWorkItem?.cancel()
+        autoMixWorkItem = nil
+        autoMixHeadUntil = nil
         visibleTokens.removeAll()
         backgroundWatchTokens.removeAll()
         artworkConsumerTokens.removeAll()
@@ -943,6 +1119,8 @@ public final class LyricsController {
         lastQuantizedSecond = nil
         song.move(to: clamped, notify: true)
         asked = .now
+        autoMixHeadUntil = nil
+        updateAutoMixState()
 
         let targetPID = Self.runningPID(for: source)
         Task { [weak self] in
@@ -986,6 +1164,7 @@ public final class LyricsController {
         hasClockLock = false
         song.isPlaying = targetPlaying
         song.move(to: nowPos, notify: true)
+        updateAutoMixState()
         onDiscreteStateChange?()
 
         let pid = Self.runningPID(for: source)
@@ -998,6 +1177,9 @@ public final class LyricsController {
 
     public func nextTrack() {
         guard song.hasTrack, let source = song.sourceApp else { return }
+        lastManualSkipDate = .now
+        autoMixHeadUntil = nil
+        if song.isAutoMixing { song.isAutoMixing = false }
         hasClockLock = false
         let pid = Self.runningPID(for: source)
         Task { [weak self] in
@@ -1008,6 +1190,9 @@ public final class LyricsController {
 
     public func previousTrack() {
         guard song.hasTrack, let source = song.sourceApp else { return }
+        lastManualSkipDate = .now
+        autoMixHeadUntil = nil
+        if song.isAutoMixing { song.isAutoMixing = false }
         hasClockLock = false
         let pid = Self.runningPID(for: source)
         Task { [weak self] in
@@ -1029,6 +1214,49 @@ public final class LyricsController {
                 guard let self else { return }
                 self.song.isLiked = confirmed
                 self.optimisticLikeState = (confirmed, Date.now.addingTimeInterval(0.6))
+            }
+        }
+    }
+
+    public func toggleShuffle() {
+        guard song.hasTrack, let source = song.sourceApp else { return }
+        let current = song.isShuffling
+        let target = !current
+        optimisticShuffleState = (target, Date.now.addingTimeInterval(1.2))
+        song.isShuffling = target
+        let pid = Self.runningPID(for: source)
+        Task { [weak self] in
+            let confirmed = await AppleEventsMediaBridge.toggleShuffle(source: source, pid: pid, currentlyShuffling: current)
+            await MainActor.run {
+                guard let self else { return }
+                self.song.isShuffling = confirmed
+                self.optimisticShuffleState = (confirmed, Date.now.addingTimeInterval(0.75))
+            }
+        }
+    }
+
+    public func cycleRepeat() {
+        guard song.hasTrack, let source = song.sourceApp else { return }
+        let current = song.repeatMode
+        let next: PlaybackRepeatMode
+        if source == .spotify {
+            next = (current == .off) ? .all : .off
+        } else {
+            switch current {
+            case .off: next = .all
+            case .all: next = .one
+            case .one: next = .off
+            }
+        }
+        optimisticRepeatState = (next, Date.now.addingTimeInterval(1.2))
+        song.repeatMode = next
+        let pid = Self.runningPID(for: source)
+        Task { [weak self] in
+            let confirmed = await AppleEventsMediaBridge.cycleRepeat(source: source, pid: pid, currentMode: current)
+            await MainActor.run {
+                guard let self else { return }
+                self.song.repeatMode = confirmed
+                self.optimisticRepeatState = (confirmed, Date.now.addingTimeInterval(0.75))
             }
         }
     }
@@ -1245,6 +1473,30 @@ public final class LyricsController {
             }
         }
 
+        if let shuffling = snap.isShuffling {
+            if let optShuf = optimisticShuffleState, optShuf.until > .now {
+                if shuffling == optShuf.isShuffling {
+                    optimisticShuffleState = nil
+                    if song.isShuffling != shuffling { song.isShuffling = shuffling }
+                }
+            } else {
+                optimisticShuffleState = nil
+                if song.isShuffling != shuffling { song.isShuffling = shuffling }
+            }
+        }
+
+        if let rpt = snap.repeatMode {
+            if let optRpt = optimisticRepeatState, optRpt.until > .now {
+                if rpt == optRpt.mode {
+                    optimisticRepeatState = nil
+                    if song.repeatMode != rpt { song.repeatMode = rpt }
+                }
+            } else {
+                optimisticRepeatState = nil
+                if song.repeatMode != rpt { song.repeatMode = rpt }
+            }
+        }
+
         // Keep optimistic user seek visible for 0.6s until the player reflects the seek.
         if let asked, asked.timeIntervalSinceNow > -0.6, !isNew {
             scheduleRecheck()
@@ -1253,6 +1505,16 @@ public final class LyricsController {
         asked = nil
 
         if isNew {
+            let wasNearEnd = (lastKnownSource == .music)
+                && (snap.source == .music)
+                && lastKnownDuration >= 25.0
+                && (lastKnownDuration - lastKnownPosition) <= 14.0
+            let wasManualSkip = lastManualSkipDate.map { Date.now.timeIntervalSince($0) < 2.0 } ?? false
+            if wasNearEnd && !wasManualSkip && snap.isPlaying && Self.isAppleMusicAutoMixEnabled() {
+                autoMixHeadUntil = Date.now.addingTimeInterval(5.0)
+            } else {
+                autoMixHeadUntil = nil
+            }
             clockGeneration &+= 1
             optimisticPlayState = nil
             optimisticLikeState = nil
@@ -1289,6 +1551,8 @@ public final class LyricsController {
                     canSeek: snap.canSeek,
                     artworkURLString: snap.artworkURLString,
                     isLiked: snap.isLiked,
+                    isShuffling: snap.isShuffling,
+                    repeatMode: snap.repeatMode,
                     sentAt: snap.sentAt,
                     receivedAt: snap.receivedAt
                 )
@@ -1303,6 +1567,10 @@ public final class LyricsController {
         if song.playbackRate != effectiveRate { song.playbackRate = effectiveRate }
 
         reconcileClock(snapshot: effectiveSnap, isNew: isNew)
+        lastKnownSource = effectiveSnap.source
+        lastKnownDuration = effectiveSnap.duration
+        lastKnownPosition = song.position(at: .now)
+        updateAutoMixState()
 
         if isNew {
             lastArtworkURLString = snap.artworkURLString
@@ -1630,6 +1898,10 @@ public final class LyricsController {
             self.song.canSeek = false
             self.song.isExplicit = false
             self.song.isLiked = false
+            self.song.isAutoMixing = false
+            self.autoMixWorkItem?.cancel()
+            self.autoMixWorkItem = nil
+            self.autoMixHeadUntil = nil
             self.song.artworkImage = nil
             self.song.artworkBlurredImage = nil
             self.song.artworkVideoURL = nil
@@ -1647,6 +1919,69 @@ public final class LyricsController {
         }
         loseSongWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.7, execute: work)
+    }
+
+    private static func isAppleMusicAutoMixEnabled() -> Bool {
+        let enabled = (CFPreferencesCopyAppValue("TransitionsEnabled" as CFString, "com.apple.Music" as CFString) as? NSNumber)?.boolValue ?? false
+        let style = (CFPreferencesCopyAppValue("TransitionStyle" as CFString, "com.apple.Music" as CFString) as? NSNumber)?.intValue ?? 0
+        return enabled && style == 1
+    }
+
+    /// Event-driven zero-polling Apple Music AutoMix scheduler: flips `song.isAutoMixing` on during
+    /// outgoing mix tails (final 10 s) and automatic incoming track blends (first 5 s) whenever
+    /// Apple Music's Song Transitions preference is set to AutoMix.
+    private func updateAutoMixState() {
+        autoMixWorkItem?.cancel()
+        autoMixWorkItem = nil
+
+        guard song.hasTrack,
+              song.isPlaying,
+              song.sourceApp == .music,
+              Self.isAppleMusicAutoMixEnabled() else {
+            autoMixHeadUntil = nil
+            if song.isAutoMixing { song.isAutoMixing = false }
+            return
+        }
+
+        let now = Date.now
+        let pos = song.position(at: now)
+        let dur = song.length
+        let rate = max(0.25, song.playbackRate)
+
+        if let headUntil = autoMixHeadUntil {
+            if now < headUntil {
+                if !song.isAutoMixing { song.isAutoMixing = true }
+                scheduleAutoMixWake(after: max(0.05, headUntil.timeIntervalSince(now) + 0.02))
+                return
+            } else {
+                autoMixHeadUntil = nil
+            }
+        }
+
+        let tailLead: Double = 10.0
+        if dur >= 25.0 {
+            let remaining = dur - pos
+            if remaining <= tailLead && remaining > 0.05 {
+                if !song.isAutoMixing { song.isAutoMixing = true }
+                return
+            } else if remaining > tailLead {
+                if song.isAutoMixing { song.isAutoMixing = false }
+                let delay = min(300.0, max(0.1, (remaining - tailLead) / rate))
+                scheduleAutoMixWake(after: delay)
+                return
+            }
+        }
+
+        if song.isAutoMixing { song.isAutoMixing = false }
+    }
+
+    private func scheduleAutoMixWake(after delay: TimeInterval) {
+        autoMixWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.updateAutoMixState()
+        }
+        autoMixWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
     }
 
     private func scheduleRecheck(after delay: TimeInterval = 0.7) {

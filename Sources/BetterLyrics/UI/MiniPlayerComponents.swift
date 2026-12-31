@@ -70,9 +70,9 @@ struct LiveWaveformView: NSViewRepresentable {
         leadingColor: Color,
         trailingColor: Color? = nil,
         barCount: Int = 6,
-        barWidth: CGFloat = 2.6,
-        barSpacing: CGFloat = 2.2,
-        maxHeight: CGFloat = 20
+        barWidth: CGFloat = 2.0,
+        barSpacing: CGFloat = 1.65,
+        maxHeight: CGFloat = 14.5
     ) {
         self.isPlaying = isPlaying
         self.isActive = isActive
@@ -129,6 +129,7 @@ final class LiveWaveformNSView: NSView {
     private var fallbackTimer: Timer?
     private var lastFrameTime: CFTimeInterval = 0
     private var smoothedLevels: [CGFloat]
+    private var barVelocities: [CGFloat]
     private var currentLeadingCG: CGColor?
     private var currentTrailingCG: CGColor?
 
@@ -138,6 +139,7 @@ final class LiveWaveformNSView: NSView {
         self.barSpacing = barSpacing
         self.maxHeight = maxHeight
         self.smoothedLevels = [CGFloat](repeating: 0, count: max(3, barCount))
+        self.barVelocities = [CGFloat](repeating: 0, count: max(3, barCount))
         super.init(frame: .zero)
         wantsLayer = true
         layer?.masksToBounds = false
@@ -232,12 +234,18 @@ final class LiveWaveformNSView: NSView {
             LiveAudioSpectrumTap.shared.release(token: tapToken)
         }
         stopFrameLoop()
-        for i in 0..<smoothedLevels.count { smoothedLevels[i] = 0 }
+        for i in 0..<smoothedLevels.count {
+            smoothedLevels[i] = 0
+            barVelocities[i] = 0
+        }
         layoutBars()
     }
 
     private func hasNonZeroBar() -> Bool {
-        smoothedLevels.contains { $0 > 0.004 }
+        for i in 0..<barCount {
+            if smoothedLevels[i] > 0.004 || abs(barVelocities[i]) > 0.01 { return true }
+        }
+        return false
     }
 
     private func startFrameLoop() {
@@ -296,21 +304,36 @@ final class LiveWaveformNSView: NSView {
             targets = [CGFloat](repeating: 0, count: barCount)
         }
 
-        // Frame-rate-independent fast attack / silky Apple decay toward target (or circular dots).
-        let attackRate = CGFloat(1.0 - exp(-dt * 28.0))
-        let decayRate = CGFloat(1.0 - exp(-dt * 11.5))
+        // Fluid critically-damped 2nd-order spring physics per bar: brisk musical attack on beats
+        // and silky liquid-mercury decay back toward rest (collapsing into 6 crisp circular dots).
         var anyActive = false
 
         for i in 0..<barCount {
             let target = targets[i]
             let cur = smoothedLevels[i]
-            let factor = target > cur ? attackRate : decayRate
-            var next = cur + (target - cur) * factor
-            if next < 0.003 && target == 0 {
+            var vel = barVelocities[i]
+
+            let rising = target > cur
+            let stiffness: CGFloat = rising ? 460.0 : 165.0
+            let damping: CGFloat = rising ? 34.0 : 23.0
+
+            let force = (target - cur) * stiffness - vel * damping
+            vel += force * CGFloat(dt)
+            var next = cur + vel * CGFloat(dt)
+            if next < 0 {
                 next = 0
+                if vel < 0 { vel = 0 }
+            } else if next > 1 {
+                next = 1
+                if vel > 0 { vel = 0 }
+            }
+            if target == 0 && next < 0.003 && abs(vel) < 0.02 {
+                next = 0
+                vel = 0
             }
             smoothedLevels[i] = next
-            if next > 0.003 { anyActive = true }
+            barVelocities[i] = vel
+            if next > 0.003 || abs(vel) > 0.015 { anyActive = true }
         }
 
         layoutBars()
@@ -574,7 +597,7 @@ struct ProgressiveFadeArtworkView: View {
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         .mask {
             // Smoothly interpolates between a full opaque rectangle (thumbnail) and a bottom-melted
-            // full-bleed hero mask so the single artwork view morphs cleanly without snapping!
+            // full-bleed hero mask so the single artwork view morphs cleanly without snapping or distortion.
             LinearGradient(
                 stops: [
                     .init(color: .white, location: 0.0),
@@ -655,19 +678,23 @@ struct ProgressiveFadeArtworkView: View {
 struct ExplicitBadgeView: View {
     let usePlusLighter: Bool
     var usesDarkSurface: Bool = false
+    var useGreyOnLightBackdrop: Bool = false
     var scale: CGFloat = 1.0
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let onDark = usePlusLighter || usesDarkSurface || colorScheme == .dark
-        let fg: Color = usePlusLighter
-            ? Color.white.opacity(0.84)
-            : (onDark ? Color.white.opacity(0.92) : Color.black.opacity(0.76))
+        let effectivePlusLighter = usePlusLighter && !useGreyOnLightBackdrop
+        let onDark = effectivePlusLighter || usesDarkSurface || colorScheme == .dark
+        let fg: Color = useGreyOnLightBackdrop
+            ? Color(red: 0.28, green: 0.28, blue: 0.31).opacity(0.76)
+            : (effectivePlusLighter
+                ? Color.white.opacity(0.84)
+                : (onDark ? Color.white.opacity(0.92) : Color.black.opacity(0.76)))
 
         Image(systemName: "e.square.fill")
-            .font(.system(size: 13.5 * scale, weight: .semibold))
+            .font(.system(size: 12.0 * scale, weight: .semibold))
             .foregroundStyle(fg)
-            .blendMode(usePlusLighter ? .plusLighter : .normal)
+            .blendMode(effectivePlusLighter ? .plusLighter : .normal)
             .accessibilityLabel("Explicit")
     }
 }
@@ -823,6 +850,7 @@ struct MiniPlayerGlyphButton: View {
     let usePlusLighter: Bool
     var highlightUsesPlusLighter: Bool = false
     var usesDarkSurface: Bool = false
+    var useGreyOnLightBackdrop: Bool = false
     let isDisabled: Bool
     let helpText: String
     let action: () -> Void
@@ -830,24 +858,38 @@ struct MiniPlayerGlyphButton: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var isPressed = false
 
+    private var effectivePlusLighter: Bool {
+        usePlusLighter && !useGreyOnLightBackdrop
+    }
+
+    private var effectiveHighlightPlusLighter: Bool {
+        highlightUsesPlusLighter && !useGreyOnLightBackdrop
+    }
+
     private var highlightBase: Color {
-        (highlightUsesPlusLighter || usesDarkSurface || colorScheme == .dark) ? .white : .black
+        if useGreyOnLightBackdrop {
+            return Color(red: 0.28, green: 0.28, blue: 0.31)
+        }
+        return (effectiveHighlightPlusLighter || usesDarkSurface || colorScheme == .dark) ? .white : .black
     }
 
     var body: some View {
         let activePress = isPressed && !isDisabled
+        let pressOpacity: Double = useGreyOnLightBackdrop
+            ? 0.18
+            : (effectiveHighlightPlusLighter ? 0.24 : 0.16)
         ZStack {
             Circle()
-                .fill(highlightBase.opacity(activePress ? (highlightUsesPlusLighter ? 0.24 : 0.16) : 0.0))
-                .blendMode(highlightUsesPlusLighter ? .plusLighter : .normal)
+                .fill(highlightBase.opacity(activePress ? pressOpacity : 0.0))
+                .blendMode(effectiveHighlightPlusLighter ? .plusLighter : .normal)
                 .frame(width: hitSize, height: hitSize)
                 .scaleEffect(activePress ? 1.0 : 0.78)
 
             Image(systemName: systemImage)
                 .font(.system(size: fontSize, weight: weight))
                 .foregroundStyle(isDisabled ? foreground.opacity(0.32) : foreground)
-                .blendMode(usePlusLighter ? .plusLighter : .normal)
-                .contentTransition(.symbolEffect(.replace))
+                .blendMode(effectivePlusLighter ? .plusLighter : .normal)
+                .contentTransition(.symbolEffect(.replace, options: .speed(2.0)))
         }
         .frame(width: hitSize, height: hitSize)
         .scaleEffect(activePress ? 0.86 : 1.0)
@@ -881,6 +923,8 @@ struct MiniPlayerSideSlotButton: View {
     let isPopOutOpen: Bool
     let usePlusLighter: Bool
     var usesDarkSurface: Bool = false
+    var useGreyOnLightBackdrop: Bool = false
+    var horizontalAlignment: HorizontalAlignment = .center
     let scale: CGFloat
     let onTrigger: (MiniPlayerSideAction) -> Void
 
@@ -910,6 +954,8 @@ struct MiniPlayerSideSlotButton: View {
         case .favorite: return song.isLiked
         case .upNext: return isUpNextActive
         case .lyrics: return isLyricsActive
+        case .shuffle: return song.isShuffling
+        case .repeatMode: return song.repeatMode != .off
         case .popOutLyrics: return isPopOutOpen
         case .seekBackward, .seekForward, .openPlayer, .none: return false
         }
@@ -921,6 +967,7 @@ struct MiniPlayerSideSlotButton: View {
         case .favorite: return !song.hasTrack || !song.canLike
         case .upNext: return !song.hasTrack
         case .lyrics: return !isLyricsActive && !hasAvailableLyrics
+        case .shuffle, .repeatMode: return !song.hasTrack || song.sourceApp == nil
         case .popOutLyrics: return false
         case .seekBackward, .seekForward: return !song.hasTrack || !song.canSeek
         case .openPlayer: return song.sourceApp == nil
@@ -937,6 +984,13 @@ struct MiniPlayerSideSlotButton: View {
             }
         case .upNext: return "list.bullet"
         case .lyrics: return isLyricsActive ? "quote.bubble.fill" : "quote.bubble"
+        case .shuffle: return song.isShuffling ? "shuffle.circle.fill" : "shuffle"
+        case .repeatMode:
+            switch song.repeatMode {
+            case .off: return "repeat"
+            case .all: return "repeat.circle.fill"
+            case .one: return "repeat.1.circle.fill"
+            }
         case .popOutLyrics: return isPopOutOpen ? "macwindow" : "arrow.up.right.square"
         case .seekBackward: return "gobackward.15"
         case .seekForward: return "goforward.15"
@@ -954,6 +1008,14 @@ struct MiniPlayerSideSlotButton: View {
             base = isUpNextActive ? "Back to artwork" : "Up Next"
         case .lyrics:
             base = isDisabled ? "No lyrics available" : (isLyricsActive ? "Hide lyrics" : "Show lyrics")
+        case .shuffle:
+            base = song.isShuffling ? "Turn off shuffle" : "Shuffle"
+        case .repeatMode:
+            switch song.repeatMode {
+            case .off: base = "Repeat all"
+            case .all: base = song.sourceApp == .spotify ? "Turn off repeat" : "Repeat one"
+            case .one: base = "Turn off repeat"
+            }
         case .popOutLyrics:
             base = isPopOutOpen ? "Close pop-out lyrics" : "Open pop-out lyrics"
         case .seekBackward:
@@ -971,61 +1033,77 @@ struct MiniPlayerSideSlotButton: View {
         return base
     }
 
+    private var effectivePlusLighter: Bool {
+        usePlusLighter && !useGreyOnLightBackdrop
+    }
+
     private var onDarkSurface: Bool {
-        usePlusLighter || usesDarkSurface || colorScheme == .dark
+        effectivePlusLighter || usesDarkSurface || colorScheme == .dark
     }
 
     private var baseInk: Color {
-        onDarkSurface ? .white : .black
+        if useGreyOnLightBackdrop {
+            return Color(red: 0.28, green: 0.28, blue: 0.31)
+        }
+        return onDarkSurface ? .white : .black
     }
 
     private var iconColor: Color {
+        if useGreyOnLightBackdrop {
+            return baseInk.opacity(isDisabled ? 0.24 : 0.72)
+        }
         if isDisabled {
-            return baseInk.opacity(usePlusLighter ? 0.16 : 0.18)
+            return baseInk.opacity(effectivePlusLighter ? 0.16 : 0.18)
         }
         // Both activated and unactivated side buttons share the same calm translucent ink
         // matching the timer numbers; filled vs outlined symbols distinguish active state.
-        return baseInk.opacity(usePlusLighter ? 0.64 : (onDarkSurface ? 0.62 : 0.54))
+        return baseInk.opacity(effectivePlusLighter ? 0.64 : (onDarkSurface ? 0.62 : 0.54))
     }
 
     var body: some View {
+        let layoutW: CGFloat = (horizontalAlignment == .center ? 36 : 22) * scale
         if primaryAction == .none && alternateAction == .none {
             Color.clear
-                .frame(width: 36 * scale, height: 36 * scale)
+                .frame(width: layoutW, height: 36 * scale)
         } else {
             let activePress = isPressed && !isDisabled
+            let pressOpacity: Double = useGreyOnLightBackdrop
+                ? 0.18
+                : (effectivePlusLighter ? 0.24 : 0.16)
+            let activeDotAlpha: Double = useGreyOnLightBackdrop ? 0.70 : 0.62
+            let inactiveDotAlpha: Double = useGreyOnLightBackdrop ? 0.28 : 0.26
             ZStack {
                 Circle()
-                    .fill(baseInk.opacity(activePress ? (usePlusLighter ? 0.24 : 0.16) : 0.0))
-                    .blendMode(usePlusLighter ? .plusLighter : .normal)
+                    .fill(baseInk.opacity(activePress ? pressOpacity : 0.0))
+                    .blendMode(effectivePlusLighter ? .plusLighter : .normal)
                     .frame(width: 36 * scale, height: 36 * scale)
                     .scaleEffect(activePress ? 1.0 : 0.78)
 
-                VStack(spacing: hasAlternate ? 3.2 * scale : 0) {
+                VStack(spacing: hasAlternate ? 3.0 * scale : 0) {
                     Image(systemName: symbolName)
                         .font(.system(size: 19.5 * scale, weight: .semibold))
                         .foregroundStyle(iconColor)
-                        .blendMode(usePlusLighter ? .plusLighter : .normal)
-                        .contentTransition(.symbolEffect(.replace))
-                        .frame(height: 23 * scale)
+                        .blendMode(effectivePlusLighter ? .plusLighter : .normal)
+                        .contentTransition(.symbolEffect(.replace, options: .speed(2.0)))
+                        .frame(height: 22 * scale)
 
                     if hasAlternate {
                         HStack(spacing: 3.2 * scale) {
                             Circle()
-                                .fill(baseInk.opacity(showingAlternate ? 0.26 : 0.62))
+                                .fill(baseInk.opacity(showingAlternate ? inactiveDotAlpha : activeDotAlpha))
                                 .frame(width: 3.3 * scale, height: 3.3 * scale)
                             Circle()
-                                .fill(baseInk.opacity(showingAlternate ? 0.62 : 0.26))
+                                .fill(baseInk.opacity(showingAlternate ? activeDotAlpha : inactiveDotAlpha))
                                 .frame(width: 3.3 * scale, height: 3.3 * scale)
                         }
-                        .blendMode(usePlusLighter ? .plusLighter : .normal)
+                        .blendMode(effectivePlusLighter ? .plusLighter : .normal)
                     }
                 }
             }
-            .frame(width: 38 * scale, height: 36 * scale)
+            .frame(width: layoutW, height: 36 * scale, alignment: .center)
             .scaleEffect(activePress ? 0.86 : 1.0)
             .animation(.spring(response: 0.22, dampingFraction: 0.72), value: activePress)
-            .animation(.easeOut(duration: 0.14), value: showingAlternate)
+            .animation(.easeOut(duration: 0.07), value: showingAlternate)
             .overlay {
                 MiniPlayerClickCatcher(
                     helpText: helpText,
@@ -1034,10 +1112,501 @@ struct MiniPlayerSideSlotButton: View {
                     onPressChanged: { isPressed = $0 },
                     onClick: { onTrigger(activeAction) }
                 )
+                .frame(width: 36 * scale, height: 36 * scale)
             }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(helpText)
             .accessibilityAddTraits(.isButton)
+        }
+    }
+}
+
+// MARK: - Animated Apple Music AutoMix Icon (Pure-GPU CoreAnimation, 0% CPU)
+
+/// Authentic Apple Music AutoMix icon (two interlocking rings with a live mathematical Venn
+/// intersection lens that smoothly glides, breathes, and crossfades between tracks on the GPU
+/// at 120 fps with 0% CPU, pausing cleanly whenever inactive or paused).
+struct AutoMixIconView: NSViewRepresentable {
+    let isPlaying: Bool
+    let isActive: Bool
+    let leadingColor: Color
+    let trailingColor: Color
+    var scale: CGFloat = 1.0
+
+    func makeNSView(context: Context) -> AutoMixIconNSView {
+        let view = AutoMixIconNSView(frame: .zero)
+        view.configure(
+            shouldAnimate: isPlaying && isActive && !LyricsMotion.isReduced,
+            leading: NSColor(leadingColor),
+            trailing: NSColor(trailingColor),
+            scale: scale
+        )
+        return view
+    }
+
+    func updateNSView(_ nsView: AutoMixIconNSView, context: Context) {
+        nsView.configure(
+            shouldAnimate: isPlaying && isActive && !LyricsMotion.isReduced,
+            leading: NSColor(leadingColor),
+            trailing: NSColor(trailingColor),
+            scale: scale
+        )
+    }
+
+    static func dismantleNSView(_ nsView: AutoMixIconNSView, coordinator: ()) {
+        nsView.stopAnimations()
+    }
+}
+
+final class AutoMixIconNSView: NSView {
+    private let swayContainer = CALayer()
+    private let lensOuterMaskHolder = CALayer()
+    private let lensInnerGradient = CAGradientLayer()
+    private let lensLeftMask = CAShapeLayer()
+    private let lensRightMask = CAShapeLayer()
+
+    private let ringsGradient = CAGradientLayer()
+    private let ringsMaskContainer = CALayer()
+    private let leftRing = CAShapeLayer()
+    private let rightRing = CAShapeLayer()
+
+    private var shouldAnimate = false
+    private var currentScale: CGFloat = 1.0
+    private var currentLeadingCG: CGColor?
+    private var currentTrailingCG: CGColor?
+    private var isAnimating = false
+    private var lastLaidOutSize: CGSize = .zero
+
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .never
+        setupLayers()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func setupLayers() {
+        guard let root = layer else { return }
+        root.masksToBounds = false
+
+        swayContainer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        swayContainer.masksToBounds = false
+        root.addSublayer(swayContainer)
+
+        // Exact live mathematical Venn intersection (`leftCircle ∩ rightCircle`) via nested GPU masks:
+        // `lensOuterMaskHolder` is masked by `lensRightMask`, and contains `lensInnerGradient` masked by `lensLeftMask`.
+        lensInnerGradient.startPoint = CGPoint(x: 0.0, y: 0.5)
+        lensInnerGradient.endPoint = CGPoint(x: 1.0, y: 0.5)
+        lensInnerGradient.opacity = 0.48
+        lensLeftMask.fillColor = CGColor(gray: 1, alpha: 1)
+        lensLeftMask.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        lensInnerGradient.mask = lensLeftMask
+
+        lensRightMask.fillColor = CGColor(gray: 1, alpha: 1)
+        lensRightMask.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        lensOuterMaskHolder.mask = lensRightMask
+        lensOuterMaskHolder.addSublayer(lensInnerGradient)
+        swayContainer.addSublayer(lensOuterMaskHolder)
+
+        // Interlocking stroked rings driven by a shared gradient masked by `leftRing` + `rightRing`.
+        ringsGradient.startPoint = CGPoint(x: 0.0, y: 0.5)
+        ringsGradient.endPoint = CGPoint(x: 1.0, y: 0.5)
+
+        for ring in [leftRing, rightRing] {
+            ring.fillColor = nil
+            ring.strokeColor = CGColor(gray: 1, alpha: 1)
+            ring.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+            ring.lineCap = .round
+            ringsMaskContainer.addSublayer(ring)
+        }
+        ringsGradient.mask = ringsMaskContainer
+        swayContainer.addSublayer(ringsGradient)
+    }
+
+    override var intrinsicContentSize: NSSize {
+        let diameter = 11.4 * currentScale
+        let maxOffset = 4.0 * currentScale
+        return NSSize(width: diameter + maxOffset * 2 + 2, height: diameter + 4)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            stopAnimations()
+        } else {
+            layoutGeometry()
+            syncAnimations()
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        let sizeChanged = abs(bounds.width - lastLaidOutSize.width) > 0.25
+            || abs(bounds.height - lastLaidOutSize.height) > 0.25
+        guard sizeChanged else { return }
+        lastLaidOutSize = bounds.size
+        layoutGeometry()
+        if shouldAnimate && window != nil {
+            syncAnimations(forceRestart: true)
+        }
+    }
+
+    func configure(shouldAnimate: Bool, leading: NSColor, trailing: NSColor, scale: CGFloat) {
+        let scaleChanged = abs(currentScale - scale) > 0.005
+        currentScale = scale
+        if scaleChanged {
+            invalidateIntrinsicContentSize()
+            layoutGeometry()
+        }
+
+        let lCG = leading.usingColorSpace(.sRGB)?.cgColor ?? leading.cgColor
+        let tCG = trailing.usingColorSpace(.sRGB)?.cgColor ?? trailing.cgColor
+        if currentLeadingCG != lCG || currentTrailingCG != tCG {
+            currentLeadingCG = lCG
+            currentTrailingCG = tCG
+            CATransaction.begin()
+            CATransaction.setAnimationDuration(0.24)
+            ringsGradient.colors = [lCG, tCG]
+            lensInnerGradient.colors = [lCG, tCG]
+            CATransaction.commit()
+        }
+
+        if self.shouldAnimate != shouldAnimate || scaleChanged {
+            self.shouldAnimate = shouldAnimate
+            syncAnimations(forceRestart: scaleChanged)
+        }
+    }
+
+    private func layoutGeometry() {
+        let w = bounds.width
+        let h = bounds.height
+        guard w > 1, h > 1 else { return }
+
+        let diameter = 11.4 * currentScale
+        let strokeW = 1.65 * currentScale
+        let restOffset = 3.1 * currentScale
+        let midX = w * 0.5
+        let midY = h * 0.5
+
+        let strokeInset = strokeW * 0.5
+        let ringRect = CGRect(x: strokeInset, y: strokeInset, width: diameter - strokeW, height: diameter - strokeW)
+        let ringPath = CGPath(ellipseIn: ringRect, transform: nil)
+        let fillPath = CGPath(ellipseIn: CGRect(x: 0, y: 0, width: diameter, height: diameter), transform: nil)
+        let circleBounds = CGRect(x: 0, y: 0, width: diameter, height: diameter)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        swayContainer.bounds = bounds
+        swayContainer.position = CGPoint(x: midX, y: midY)
+
+        lensOuterMaskHolder.frame = bounds
+        lensInnerGradient.frame = bounds
+        ringsGradient.frame = bounds
+        ringsMaskContainer.frame = bounds
+
+        for fillMask in [lensLeftMask, lensRightMask] {
+            fillMask.path = fillPath
+            fillMask.bounds = circleBounds
+        }
+        lensLeftMask.position = CGPoint(x: midX - restOffset, y: midY)
+        lensRightMask.position = CGPoint(x: midX + restOffset, y: midY)
+
+        for ring in [leftRing, rightRing] {
+            ring.path = ringPath
+            ring.lineWidth = strokeW
+            ring.bounds = circleBounds
+        }
+        leftRing.position = CGPoint(x: midX - restOffset, y: midY)
+        rightRing.position = CGPoint(x: midX + restOffset, y: midY)
+        CATransaction.commit()
+    }
+
+    private func syncAnimations(forceRestart: Bool = false) {
+        guard shouldAnimate, window != nil, bounds.width > 1 else {
+            stopAnimations()
+            return
+        }
+        if isAnimating && !forceRestart { return }
+        stopAnimations()
+        isAnimating = true
+
+        let midX = bounds.width * 0.5
+        let farOffset = 3.85 * currentScale
+        let nearOffset = 1.95 * currentScale
+        let halfCycle: CFTimeInterval = 1.55
+        let ease = CAMediaTimingFunction(name: .easeInEaseOut)
+        let now = CACurrentMediaTime()
+
+        // 1. Symmetrical glide toward & away from center (two tracks smoothly blending together)
+        func makeGlide(from: CGFloat, to: CGFloat, layer: CALayer) -> CABasicAnimation {
+            let anim = CABasicAnimation(keyPath: "position.x")
+            anim.fromValue = from
+            anim.toValue = to
+            anim.duration = halfCycle
+            anim.autoreverses = true
+            anim.repeatCount = .infinity
+            anim.timingFunction = ease
+            anim.beginTime = layer.convertTime(now, from: nil)
+            return anim
+        }
+
+        leftRing.add(makeGlide(from: midX - farOffset, to: midX - nearOffset, layer: leftRing), forKey: "amGlide")
+        lensLeftMask.add(makeGlide(from: midX - farOffset, to: midX - nearOffset, layer: lensLeftMask), forKey: "amGlide")
+        rightRing.add(makeGlide(from: midX + farOffset, to: midX + nearOffset, layer: rightRing), forKey: "amGlide")
+        lensRightMask.add(makeGlide(from: midX + farOffset, to: midX + nearOffset, layer: lensRightMask), forKey: "amGlide")
+
+        // 2. Gentle opposing Deck A / Deck B crossfade opacity breath
+        let leftOp = CABasicAnimation(keyPath: "opacity")
+        leftOp.fromValue = Float(0.66)
+        leftOp.toValue = Float(1.0)
+        leftOp.duration = halfCycle
+        leftOp.autoreverses = true
+        leftOp.repeatCount = .infinity
+        leftOp.timingFunction = ease
+        leftOp.beginTime = leftRing.convertTime(now, from: nil)
+        leftRing.add(leftOp, forKey: "amCrossfade")
+
+        let rightOp = CABasicAnimation(keyPath: "opacity")
+        rightOp.fromValue = Float(1.0)
+        rightOp.toValue = Float(0.66)
+        rightOp.duration = halfCycle
+        rightOp.autoreverses = true
+        rightOp.repeatCount = .infinity
+        rightOp.timingFunction = ease
+        rightOp.beginTime = rightRing.convertTime(now, from: nil)
+        rightRing.add(rightOp, forKey: "amCrossfade")
+
+        // 3. Luminous overlap lens blooms brighter right as the two rings merge deepest
+        let lensOp = CABasicAnimation(keyPath: "opacity")
+        lensOp.fromValue = Float(0.28)
+        lensOp.toValue = Float(0.68)
+        lensOp.duration = halfCycle
+        lensOp.autoreverses = true
+        lensOp.repeatCount = .infinity
+        lensOp.timingFunction = ease
+        lensOp.beginTime = lensInnerGradient.convertTime(now, from: nil)
+        lensInnerGradient.add(lensOp, forKey: "amLensPulse")
+
+        // 4. Subtle fluid harmonic sway so the pair feels alive like Apple Music's AutoMix indicator
+        let sway = CABasicAnimation(keyPath: "transform.rotation.z")
+        sway.fromValue = -0.09
+        sway.toValue = 0.09
+        sway.duration = halfCycle * 2.0
+        sway.autoreverses = true
+        sway.repeatCount = .infinity
+        sway.timingFunction = ease
+        sway.beginTime = swayContainer.convertTime(now, from: nil)
+        swayContainer.add(sway, forKey: "amSway")
+    }
+
+    func stopAnimations() {
+        isAnimating = false
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        swayContainer.removeAllAnimations()
+        swayContainer.transform = CATransform3DIdentity
+        leftRing.removeAllAnimations()
+        leftRing.opacity = 1.0
+        rightRing.removeAllAnimations()
+        rightRing.opacity = 1.0
+        lensLeftMask.removeAllAnimations()
+        lensRightMask.removeAllAnimations()
+        lensInnerGradient.removeAllAnimations()
+        lensInnerGradient.opacity = 0.45
+        CATransaction.commit()
+        layoutGeometry()
+    }
+}
+
+/// Smoothly morphs between the 6-bar Live Audio Waveform and the animated Apple Music AutoMix
+/// icon with synchronized spring blur, scale, and opacity (never popping or leaving a blank frame,
+/// while releasing the CoreAudio spectrum tap immediately when AutoMix engages for 0% idle CPU).
+struct MiniPlayerActivityIndicatorView: View {
+    let isAutoMixing: Bool
+    let isPlaying: Bool
+    let isActive: Bool
+    let leadingColor: Color
+    let trailingColor: Color
+    let width: CGFloat
+    let height: CGFloat
+    let scale: CGFloat
+    var alignment: Alignment = .trailing
+
+    var body: some View {
+        let reduced = LyricsMotion.isReduced
+        let morphAnim: Animation = reduced
+            ? .easeOut(duration: 0.18)
+            : .spring(response: 0.44, dampingFraction: 0.86)
+
+        ZStack(alignment: alignment) {
+            LiveWaveformView(
+                isPlaying: isPlaying,
+                isActive: isActive && !isAutoMixing,
+                leadingColor: leadingColor,
+                trailingColor: trailingColor,
+                barCount: 6,
+                barWidth: 2.0 * scale,
+                barSpacing: 1.65 * scale,
+                maxHeight: 14.5 * scale
+            )
+            .frame(width: width, height: height)
+            .opacity(isAutoMixing ? 0.0 : 1.0)
+            .scaleEffect(reduced ? 1.0 : (isAutoMixing ? 0.72 : 1.0))
+            .blur(radius: reduced ? 0.0 : (isAutoMixing ? 4.5 : 0.0))
+
+            AutoMixIconView(
+                isPlaying: isPlaying,
+                isActive: isActive && isAutoMixing,
+                leadingColor: leadingColor,
+                trailingColor: trailingColor,
+                scale: scale
+            )
+            .frame(width: width, height: height)
+            .opacity(isAutoMixing ? 1.0 : 0.0)
+            .scaleEffect(reduced ? 1.0 : (isAutoMixing ? 1.0 : 0.72))
+            .blur(radius: reduced ? 0.0 : (isAutoMixing ? 0.0 : 4.5))
+        }
+        .frame(width: width, height: height, alignment: alignment)
+        .animation(morphAnim, value: isAutoMixing)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(isAutoMixing ? "AutoMix active" : "Audio visualizer")
+    }
+}
+
+// MARK: - Live Waveform Color Atmospheric Backdrop (Tunable Saturation & Darkness)
+
+/// Lush multi-stop ambient background built directly from the track's live waveform palette
+/// (`artworkAccentColor` & `artworkSecondaryColor`), with live Settings sliders for saturation
+/// (`0...180%`) and darkness (`0...90%`).
+struct WaveformColorBackdropView: View {
+    let primaryColor: Color
+    let secondaryColor: Color
+    let saturation: Double
+    let darkness: Double
+
+    static func adjustedRGB(color: Color, saturation satMult: Double, darkness: Double) -> (r: Double, g: Double, b: Double) {
+        let ns = NSColor(color).usingColorSpace(.sRGB) ?? NSColor(srgbRed: 0.5, green: 0.4, blue: 0.6, alpha: 1.0)
+        var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        ns.getHue(&h, saturation: &s, brightness: &b, alpha: &a)
+        let newS = min(1.0, max(0.0, Double(s) * satMult))
+        let darkFactor = max(0.06, 1.0 - max(0.0, min(0.92, darkness)) * 0.92)
+        let newB = min(1.0, max(0.04, Double(b) * darkFactor))
+        let out = NSColor(hue: h, saturation: CGFloat(newS), brightness: CGFloat(newB), alpha: 1.0)
+            .usingColorSpace(.sRGB) ?? ns
+        return (Double(out.redComponent), Double(out.greenComponent), Double(out.blueComponent))
+    }
+
+    static func adjustedColor(_ color: Color, saturation satMult: Double, darkness: Double, brightnessOffset: Double = 0) -> Color {
+        let rgb = adjustedRGB(color: color, saturation: satMult, darkness: max(0.0, min(0.95, darkness - brightnessOffset)))
+        return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
+    }
+
+    /// True strictly when the average rendered bottom backdrop exceeds sRGB (230, 230, 230) on all 3 channels.
+    static func isBottomAboveRGB230(primary: Color, secondary: Color, saturation: Double, darkness: Double) -> Bool {
+        let p = adjustedRGB(color: primary, saturation: saturation, darkness: darkness)
+        let s = adjustedRGB(color: secondary, saturation: saturation, darkness: min(0.95, darkness + 0.08))
+        let avgR = (p.r * 0.6 + s.r * 0.4) * 255.0
+        let avgG = (p.g * 0.6 + s.g * 0.4) * 255.0
+        let avgB = (p.b * 0.6 + s.b * 0.4) * 255.0
+        return avgR > 230.0 && avgG > 230.0 && avgB > 230.0
+    }
+
+    var body: some View {
+        let topPrimary = Self.adjustedColor(primaryColor, saturation: saturation, darkness: darkness)
+        let botSecondary = Self.adjustedColor(secondaryColor, saturation: saturation, darkness: min(0.94, darkness + 0.08))
+        let deepBase = Self.adjustedColor(primaryColor, saturation: saturation * 0.92, darkness: min(0.96, darkness + 0.16))
+
+        ZStack {
+            LinearGradient(
+                colors: [topPrimary, botSecondary, deepBase],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+
+            RadialGradient(
+                colors: [topPrimary.opacity(0.75), .clear],
+                center: UnitPoint(x: 0.18, y: 0.22),
+                startRadius: 10,
+                endRadius: 260
+            )
+
+            RadialGradient(
+                colors: [botSecondary.opacity(0.68), .clear],
+                center: UnitPoint(x: 0.84, y: 0.82),
+                startRadius: 10,
+                endRadius: 250
+            )
+        }
+        .animation(.easeInOut(duration: 0.45), value: topPrimary)
+        .animation(.easeInOut(duration: 0.45), value: botSecondary)
+    }
+}
+
+// MARK: - Subtle Top-Lit Apple Widget Glass Rim (Expanded View)
+
+/// Whisper-clean overhead-lit Apple widget rim (matching Cupertino Weather & World Clock):
+/// soft light from the top edge wrapping both top corners, fading quietly along the sides with
+/// a gentler bottom bounce—zero artwork distortion, zero haze, 0% CPU, identical focused or unfocused.
+struct AppleWidgetGlassRimOverlay: View {
+    let cornerRadius: CGFloat
+    let isLightBackdrop: Bool
+    var intensity: Double = 0.45
+
+    var body: some View {
+        let strength = min(1.0, max(0.0, intensity))
+        if strength > 0.001 {
+            let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+
+            ZStack {
+                // 1. Subtle overhead glass lip catching soft light along the top curve and gentler bottom bounce
+                shape
+                    .strokeBorder(
+                        LinearGradient(
+                            stops: [
+                                .init(color: Color.white.opacity((isLightBackdrop ? 0.34 : 0.16) * strength), location: 0.00),
+                                .init(color: Color.white.opacity(0.0), location: 0.16),
+                                .init(color: Color.white.opacity(0.0), location: 0.86),
+                                .init(color: Color.white.opacity((isLightBackdrop ? 0.16 : 0.07) * strength), location: 1.00),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 2.2
+                    )
+                    .blur(radius: 1.2)
+                    .blendMode(isLightBackdrop ? .normal : .plusLighter)
+                    .clipShape(shape)
+
+                // 2. Clean 1pt top-down specular glass rim (light from directly above, quiet mid-sides, soft bottom bounce)
+                shape
+                    .strokeBorder(
+                        LinearGradient(
+                            stops: [
+                                .init(color: Color.white.opacity((isLightBackdrop ? 0.68 : 0.38) * strength), location: 0.00),
+                                .init(color: Color.white.opacity((isLightBackdrop ? 0.24 : 0.14) * strength), location: 0.14),
+                                .init(color: Color.white.opacity((isLightBackdrop ? 0.08 : 0.05) * strength), location: 0.48),
+                                .init(color: Color.white.opacity((isLightBackdrop ? 0.14 : 0.09) * strength), location: 0.86),
+                                .init(color: Color.white.opacity((isLightBackdrop ? 0.38 : 0.22) * strength), location: 1.00),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 1.0
+                    )
+                    .blendMode(isLightBackdrop ? .normal : .plusLighter)
+
+                // 3. Delicate outer edge separation only on bright white covers so the edge stays crisp on light wallpapers
+                if isLightBackdrop {
+                    shape
+                        .strokeBorder(Color.black.opacity(0.10 * strength), lineWidth: 0.5)
+                }
+            }
+            .allowsHitTesting(false)
         }
     }
 }

@@ -81,12 +81,21 @@ public enum MediaSourceApp: String, CaseIterable, Codable, Sendable, Identifiabl
     }
 }
 
+/// Playback repeat mode across Apple Music, Spotify, and Kaset / KasetPlus.
+public enum PlaybackRepeatMode: String, Codable, Equatable, Hashable, Sendable {
+    case off
+    case all
+    case one
+}
+
 /// Customizable action assignable to either side slot flanking the Mini Player's transport controls
 /// (primary action and optional `Option (⌥)` alternate action).
 public enum MiniPlayerSideAction: String, CaseIterable, Codable, Hashable, Sendable, Identifiable {
     case favorite
     case upNext
     case lyrics
+    case shuffle
+    case repeatMode
     case popOutLyrics
     case seekBackward
     case seekForward
@@ -100,6 +109,8 @@ public enum MiniPlayerSideAction: String, CaseIterable, Codable, Hashable, Senda
         case .favorite: return "Favorite / Like"
         case .upNext: return "Up Next"
         case .lyrics: return "Lyrics"
+        case .shuffle: return "Shuffle"
+        case .repeatMode: return "Repeat"
         case .popOutLyrics: return "Pop-out lyrics"
         case .seekBackward: return "Back 15 seconds"
         case .seekForward: return "Forward 15 seconds"
@@ -113,6 +124,8 @@ public enum MiniPlayerSideAction: String, CaseIterable, Codable, Hashable, Senda
         case .favorite: return "star.fill"
         case .upNext: return "list.bullet"
         case .lyrics: return "quote.bubble"
+        case .shuffle: return "shuffle"
+        case .repeatMode: return "repeat"
         case .popOutLyrics: return "macwindow"
         case .seekBackward: return "gobackward.15"
         case .seekForward: return "goforward.15"
@@ -148,6 +161,8 @@ struct MediaSnapshot: Sendable, Equatable {
     let canSeek: Bool
     let artworkURLString: String?
     let isLiked: Bool?
+    let isShuffling: Bool?
+    let repeatMode: PlaybackRepeatMode?
     let sentAt: Date
     let receivedAt: Date
 }
@@ -213,6 +228,42 @@ public enum LyricFontWeightOption: Int, CaseIterable, Codable, Hashable, Sendabl
     }
 }
 
+/// Configurable appearance & synchronized breathing pulse for the 3 instrumental progress dots.
+public struct InstrumentalDotsConfig: Equatable, Sendable {
+    public var dot1Size: CGFloat = 8.0
+    public var dot2Size: CGFloat = 8.0
+    public var dot3Size: CGFloat = 8.0
+    public var spacing: CGFloat = 6.0
+    public var verticalPadding: CGFloat = 0.0
+    public var leadingPadding: CGFloat = 0.0
+    /// Synchronized breathing cycles per second (`0.2 ... 3.0 Hz`).
+    public var pulseSpeed: Double = 0.8
+    /// Unified grow/shrink amplitude for all 3 dots together (`0.0 ... 0.50`; `0` disables scaling).
+    public var pulseIntensity: Double = 0.14
+
+    public var maxDotSize: CGFloat {
+        max(dot1Size, max(dot2Size, dot3Size))
+    }
+
+    public init() {}
+}
+
+/// Configurable Apple Music-style rising wave and progressive glow for sustained/belted lyric words,
+/// growing smoothly in both glow intensity and wave motion the longer a word is held.
+public struct LyricWordWaveConfig: Equatable, Sendable {
+    public var enabled: Bool = true
+    /// Peak Gaussian glow intensity multiplier (`0.0 ... 1.0`, default `0.45`).
+    public var glowIntensity: Double = 0.45
+    /// Max vertical wave lift in points for long held words (`0.0 ... 8.0 pt`, default `3.5 pt`).
+    public var waveHeight: CGFloat = 3.5
+    /// Max subtle scale swell for long held words (`0.0 ... 0.12`, default `0.04` = `4%`).
+    public var waveScale: CGFloat = 0.04
+    /// Minimum word duration in seconds before glow & wave engage (`0.5 ... 2.0 s`, default `0.8 s`).
+    public var minDuration: Double = 0.80
+
+    public init() {}
+}
+
 /// Isolated playback and lyrics state model.
 /// High-frequency clock properties (`position`, `moment`) are `@ObservationIgnored` so 60–120 fps
 /// `TimelineView` renders read them without triggering SwiftUI view-tree invalidations.
@@ -234,6 +285,9 @@ public final class LyricsPlaybackModel {
     public var canSeek = false
     public var isExplicit = false
     public var isLiked = false
+    public var isShuffling = false
+    public var repeatMode: PlaybackRepeatMode = .off
+    public var isAutoMixing = false
     public var artworkImage: NSImage? {
         didSet { artworkRevision &+= 1 }
     }
@@ -253,6 +307,9 @@ public final class LyricsPlaybackModel {
         didSet { lyricsRevision &+= 1 }
     }
     public var lyricFontWeight: LyricFontWeightOption = .semibold
+    public var bgLyricFontScale: CGFloat = 0.70
+    public var instrumentalDotsConfig = InstrumentalDotsConfig()
+    public var wordWaveConfig = LyricWordWaveConfig()
     public var permissionDeniedSources: Set<MediaSourceApp> = []
 
     /// Monotonic counter incremented whenever `lyrics` changes (avoids string-key hashing on hot paths).

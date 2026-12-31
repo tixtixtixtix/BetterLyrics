@@ -215,6 +215,14 @@ public struct LyricsCredit: Equatable, Sendable {
     }
 }
 
+/// An instrumental intro or mid-song break where Apple Music displays 3 sequential progress dots.
+public struct InstrumentalInterlude: Equatable, Sendable {
+    public let upcomingLineIndex: Int
+    public let start: Double
+    public let end: Double
+    public let alignment: LyricAlignment
+}
+
 public enum LyricsState: Equatable, Sendable {
     case idle
     case loading
@@ -236,6 +244,20 @@ public enum LyricsState: Equatable, Sendable {
         return nil
     }
 
+    private static func effectiveEnd(of line: LyricLine, nextStart: Double?) -> Double? {
+        let explicit = max(line.end ?? 0, line.background?.end ?? 0)
+        if explicit > 0 { return explicit }
+        if let spanEnd = max(line.spans.last?.end ?? 0, line.background?.spans.last?.end ?? 0) as Double?,
+           spanEnd > line.start {
+            return spanEnd
+        }
+        // Plain LRC lines without explicit end timestamps: only infer a break on genuinely long gaps (>= 8s).
+        if let nextStart, nextStart - line.start >= 8.0 {
+            return line.start + 3.5
+        }
+        return nil
+    }
+
     /// The line index currently being sung at `time`, or nil during an intro or long instrumental break.
     public func activeIndex(at time: Double) -> Int? {
         guard case .loaded(let lines, true, _) = self, !lines.isEmpty else { return nil }
@@ -251,14 +273,52 @@ public enum LyricsState: Equatable, Sendable {
             }
         }
         guard found >= 0 else { return nil }
-        if let end = lines[found].end {
-            if found + 1 < lines.count {
-                if t > end + 1.4, lines[found + 1].start - end > 4.0 { return nil }
+        let nextStart: Double? = (found + 1 < lines.count) ? lines[found + 1].start : nil
+        if let end = Self.effectiveEnd(of: lines[found], nextStart: nextStart) {
+            if let nextStart {
+                if t > end + 0.85, nextStart - end >= 4.0 { return nil }
             } else if t > end + 3.5 {
                 return nil
             }
         }
         return found
+    }
+
+    /// Active instrumental interlude (intro or >= 4 s mid-song break) at `time`, or nil while singing.
+    public func instrumentalInterlude(at time: Double) -> InstrumentalInterlude? {
+        guard case .loaded(let lines, true, _) = self, !lines.isEmpty else { return nil }
+        guard activeIndex(at: time) == nil else { return nil }
+        let t = time + 0.06
+
+        // Intro instrumental before line 0
+        if t < lines[0].start {
+            let introEnd = lines[0].start - 0.06
+            guard introEnd >= 3.5, time < introEnd else { return nil }
+            return InstrumentalInterlude(
+                upcomingLineIndex: 0,
+                start: 0.0,
+                end: introEnd,
+                alignment: lines[0].alignment
+            )
+        }
+
+        // Mid-song instrumental break between lines[nextIdx - 1] and lines[nextIdx]
+        guard let nextIdx = lines.firstIndex(where: { $0.start > t }), nextIdx > 0 else { return nil }
+        let prev = lines[nextIdx - 1]
+        let next = lines[nextIdx]
+        guard let prevEnd = Self.effectiveEnd(of: prev, nextStart: next.start),
+              next.start - prevEnd >= 4.0 else {
+            return nil
+        }
+        let gapStart = prevEnd + 0.85
+        let gapEnd = next.start - 0.06
+        guard gapEnd - gapStart >= 2.2, t >= gapStart, time < gapEnd else { return nil }
+        return InstrumentalInterlude(
+            upcomingLineIndex: nextIdx,
+            start: gapStart,
+            end: gapEnd,
+            alignment: next.alignment
+        )
     }
 
     /// All lines currently being sung at `time`: returns a single line for sequential lyrics, and multiple lines only
@@ -289,8 +349,8 @@ public enum LyricsState: Equatable, Sendable {
         return lines.count - 1
     }
 
-    /// Exact next song timestamp (> `time`) at which `activeIndex`, `activeIndices`, or `focusIndex`
-    /// can change, allowing the stage to sleep with 0% CPU between line transitions.
+    /// Exact next song timestamp (> `time`) at which `activeIndex`, `activeIndices`, `focusIndex`,
+    /// or `instrumentalInterlude` can change, allowing the stage to sleep with 0% CPU between transitions.
     public func nextTransitionTime(after time: Double) -> Double? {
         guard case .loaded(let lines, true, _) = self, !lines.isEmpty else { return nil }
         let lead = 0.06
@@ -316,7 +376,7 @@ public enum LyricsState: Equatable, Sendable {
             }
         }
 
-        // Next line activation (and focus handoff during intros/breaks).
+        // Next line activation (and focus / interlude handoff).
         let nextIdx = found + 1
         if nextIdx < lines.count {
             consider(lines[nextIdx].start - lead)
@@ -324,11 +384,11 @@ public enum LyricsState: Equatable, Sendable {
         }
 
         if found >= 0 {
-            // Instrumental break / end-of-song exit threshold for the latest line.
-            if let end = lines[found].end {
-                if found + 1 < lines.count {
-                    if lines[found + 1].start - end > 4.0 {
-                        consider(end + 1.4 - lead)
+            let nextStart: Double? = (found + 1 < lines.count) ? lines[found + 1].start : nil
+            if let end = Self.effectiveEnd(of: lines[found], nextStart: nextStart) {
+                if let nextStart {
+                    if nextStart - end >= 4.0 {
+                        consider(end + 0.85 - lead)
                     }
                 } else {
                     consider(end + 3.5 - lead)
@@ -455,6 +515,7 @@ public final class LyricsLayout {
         let revision: Int
         let width: Int
         let scaleBucket: Int
+        let bgScaleBucket: Int
         let weightRaw: Int
     }
 
@@ -464,19 +525,21 @@ public final class LyricsLayout {
     private static var revCacheOrder: [RevisionCacheKey] = []
     private static var revCacheEntries: [RevisionCacheKey: LyricsLayout] = [:]
 
-    /// Fast zero-allocation cache lookup keyed by monotonic lyrics revision, width, font scale, and weight.
+    /// Fast zero-allocation cache lookup keyed by monotonic lyrics revision, width, font scale, background scale, and weight.
     public static func cached(
         for lines: [LyricLine],
         revision: Int,
         width: CGFloat,
         fontScale: CGFloat = 1.0,
+        bgScale: CGFloat = 0.70,
         weight: LyricFontWeightOption = .semibold
     ) -> LyricsLayout {
         let bucketWidth = max(80, width.rounded())
         let scaleBucket = Int((fontScale * 100).rounded())
-        let key = RevisionCacheKey(revision: revision, width: Int(bucketWidth), scaleBucket: scaleBucket, weightRaw: weight.rawValue)
+        let bgScaleBucket = Int((bgScale * 100).rounded())
+        let key = RevisionCacheKey(revision: revision, width: Int(bucketWidth), scaleBucket: scaleBucket, bgScaleBucket: bgScaleBucket, weightRaw: weight.rawValue)
         if let hit = revCacheEntries[key] { return hit }
-        let built = LyricsLayout(lines: lines, width: bucketWidth, fontScale: fontScale, weight: weight)
+        let built = LyricsLayout(lines: lines, width: bucketWidth, fontScale: fontScale, bgScale: bgScale, weight: weight)
         if revCacheOrder.count >= 20, let oldest = revCacheOrder.first {
             revCacheOrder.removeFirst()
             revCacheEntries.removeValue(forKey: oldest)
@@ -490,13 +553,15 @@ public final class LyricsLayout {
         for lines: [LyricLine],
         width: CGFloat,
         fontScale: CGFloat = 1.0,
+        bgScale: CGFloat = 0.70,
         weight: LyricFontWeightOption = .semibold
     ) -> LyricsLayout {
         let bucketWidth = max(80, width.rounded())
         let scaleBucket = Int((fontScale * 100).rounded())
-        let key = "\(Int(bucketWidth))|\(scaleBucket)|\(weight.rawValue)|\(lines.count)|\(lines.first?.text ?? "")|\(lines.last?.text ?? "")|\(lines.last?.start ?? 0)"
+        let bgScaleBucket = Int((bgScale * 100).rounded())
+        let key = "\(Int(bucketWidth))|\(scaleBucket)|\(bgScaleBucket)|\(weight.rawValue)|\(lines.count)|\(lines.first?.text ?? "")|\(lines.last?.text ?? "")|\(lines.last?.start ?? 0)"
         if let hit = cacheEntries[key] { return hit }
-        let built = LyricsLayout(lines: lines, width: bucketWidth, fontScale: fontScale, weight: weight)
+        let built = LyricsLayout(lines: lines, width: bucketWidth, fontScale: fontScale, bgScale: bgScale, weight: weight)
         if cacheOrder.count >= 20, let oldest = cacheOrder.first {
             cacheOrder.removeFirst()
             cacheEntries.removeValue(forKey: oldest)
@@ -522,6 +587,50 @@ public final class LyricsLayout {
         return StyleMetrics(attrs: attrs, blockAttrs: blockAttrs, spaceWidth: space, rowHeight: rowHeight, rowStep: rowHeight + rowGap)
     }
 
+    /// Breaks a single over-wide word or span into chunks that each fit within `maxWidth`,
+    /// preferring natural break characters (`-`, `–`, `—`, `/`) before falling back to character breaks.
+    private static func splitOverwideToken(_ text: String, maxWidth: CGFloat, attrs: [NSAttributedString.Key: Any]) -> [String] {
+        guard !text.isEmpty else { return [] }
+        if (text as NSString).size(withAttributes: attrs).width <= maxWidth {
+            return [text]
+        }
+        let chars = Array(text)
+        var chunks: [String] = []
+        var start = 0
+        while start < chars.count {
+            // Binary search for the longest prefix starting at `start` that fits within `maxWidth`.
+            var lo = start + 1
+            var hi = chars.count
+            var best = start + 1
+            while lo <= hi {
+                let mid = (lo + hi) / 2
+                let candidate = String(chars[start..<mid])
+                let w = (candidate as NSString).size(withAttributes: attrs).width
+                if w <= maxWidth {
+                    best = mid
+                    lo = mid + 1
+                } else {
+                    hi = mid - 1
+                }
+            }
+            var end = best
+            // If we didn't reach the end of the token, prefer breaking right after a hyphen or slash.
+            if end < chars.count {
+                let minBreak = start + max(1, (end - start) / 2)
+                for i in stride(from: end - 1, through: minBreak, by: -1) {
+                    let c = chars[i]
+                    if c == "-" || c == "–" || c == "—" || c == "/" {
+                        end = i + 1
+                        break
+                    }
+                }
+            }
+            chunks.append(String(chars[start..<end]))
+            start = end
+        }
+        return chunks
+    }
+
     private static func layoutBlock(
         text: String,
         words: [LyricWord],
@@ -535,21 +644,27 @@ public final class LyricsLayout {
             var spansOut: [PlacedSpan] = []
             spansOut.reserveCapacity(words.count * 2)
             var rows: [String] = []
-            var currentRowWords: [String] = []
+            var currentRowParts: [String] = []
             var currentRowSpans: [PlacedSpan] = []
             var x: CGFloat = 0
             var row = 0
 
             func flushRow() {
-                guard !currentRowWords.isEmpty else { return }
-                let rowWidth = max(0, x - style.spaceWidth)
+                guard !currentRowSpans.isEmpty else { return }
+                let rowWidth = currentRowSpans.map { $0.x + $0.width }.max() ?? 0
                 let shift = alignment == .trailing ? max(0, fullWidth - rowWidth) : 0
                 for sp in currentRowSpans {
                     spansOut.append(PlacedSpan(span: sp.span, x: sp.x + shift, y: sp.y, width: sp.width, height: sp.height))
                 }
-                rows.append(currentRowWords.joined(separator: " "))
-                currentRowWords.removeAll(keepingCapacity: true)
+                rows.append(currentRowParts.joined())
+                currentRowParts.removeAll(keepingCapacity: true)
                 currentRowSpans.removeAll(keepingCapacity: true)
+            }
+
+            func nextRow() {
+                flushRow()
+                x = 0
+                row += 1
             }
 
             for word in words {
@@ -562,26 +677,73 @@ public final class LyricsLayout {
                     wordWidth += w
                 }
                 if x > 0, x + wordWidth > wrapWidth {
-                    flushRow()
-                    x = 0
-                    row += 1
+                    nextRow()
                 }
-                let y = CGFloat(row) * style.rowStep
-                var sx = x
-                for (idx, sp) in word.spans.enumerated() {
-                    let w = widths[idx]
-                    currentRowSpans.append(PlacedSpan(span: sp, x: sx, y: y, width: w, height: style.rowHeight))
-                    sx += w
+
+                if wordWidth <= wrapWidth {
+                    let y = CGFloat(row) * style.rowStep
+                    if !currentRowParts.isEmpty { currentRowParts.append(" ") }
+                    var sx = x
+                    for (idx, sp) in word.spans.enumerated() {
+                        let w = widths[idx]
+                        currentRowSpans.append(PlacedSpan(span: sp, x: sx, y: y, width: w, height: style.rowHeight))
+                        sx += w
+                    }
+                    currentRowParts.append(word.text)
+                    x += wordWidth + style.spaceWidth
+                } else {
+                    // Single word exceeds the available line width: wrap cleanly across spans or characters
+                    // while preserving exact proportional word-sweep timestamps on every wrapped line.
+                    if !currentRowParts.isEmpty { currentRowParts.append(" ") }
+                    for (idx, sp) in word.spans.enumerated() {
+                        let spW = widths[idx]
+                        if spW <= wrapWidth {
+                            if x > 0, x + spW > wrapWidth {
+                                nextRow()
+                            }
+                            let y = CGFloat(row) * style.rowStep
+                            currentRowSpans.append(PlacedSpan(span: sp, x: x, y: y, width: spW, height: style.rowHeight))
+                            currentRowParts.append(sp.text)
+                            x += spW
+                        } else {
+                            let chunks = splitOverwideToken(sp.text, maxWidth: wrapWidth, attrs: style.attrs)
+                            let totalChars = max(1, chunks.reduce(0) { $0 + $1.count })
+                            let spanDur = max(0.0, sp.end - sp.start)
+                            var charCursor = 0
+                            for (cIdx, chunk) in chunks.enumerated() {
+                                let cw = (chunk as NSString).size(withAttributes: style.attrs).width
+                                if x > 0, x + cw > wrapWidth {
+                                    nextRow()
+                                }
+                                let cStart = sp.start + spanDur * (Double(charCursor) / Double(totalChars))
+                                charCursor += chunk.count
+                                let cEnd = sp.start + spanDur * (Double(charCursor) / Double(totalChars))
+                                let isLastChunk = (cIdx == chunks.count - 1)
+                                let piece = LyricSpan(
+                                    start: cStart,
+                                    end: cEnd,
+                                    text: chunk,
+                                    trailingSpace: isLastChunk ? sp.trailingSpace : false
+                                )
+                                let y = CGFloat(row) * style.rowStep
+                                currentRowSpans.append(PlacedSpan(span: piece, x: x, y: y, width: cw, height: style.rowHeight))
+                                currentRowParts.append(chunk)
+                                x += cw
+                                if !isLastChunk {
+                                    nextRow()
+                                }
+                            }
+                        }
+                    }
+                    x += style.spaceWidth
                 }
-                currentRowWords.append(word.text)
-                x += wordWidth + style.spaceWidth
             }
             flushRow()
             let h = CGFloat(row) * style.rowStep + style.rowHeight
             let phrases = buildPhrases(from: spansOut)
             return PlacedBlock(originY: originY, height: h, wrappedText: rows.joined(separator: "\n"), spans: spansOut, phrases: phrases)
         } else {
-            // Wrap plain/line-synced text explicitly so multi-singer channels stay aligned with word-timed lines.
+            // Wrap plain/line-synced text explicitly so multi-singer channels and over-wide single words never clip.
             let rawWords = text.split(whereSeparator: \.isWhitespace).map(String.init)
             var rows: [String] = []
             var current: [String] = []
@@ -593,8 +755,21 @@ public final class LyricsLayout {
                     current.removeAll(keepingCapacity: true)
                     x = 0
                 }
-                current.append(word)
-                x += w + style.spaceWidth
+                if w <= wrapWidth {
+                    current.append(word)
+                    x += w + style.spaceWidth
+                } else {
+                    let chunks = splitOverwideToken(word, maxWidth: wrapWidth, attrs: style.attrs)
+                    for (cIdx, chunk) in chunks.enumerated() {
+                        let cw = (chunk as NSString).size(withAttributes: style.attrs).width
+                        if cIdx < chunks.count - 1 {
+                            rows.append(chunk)
+                        } else {
+                            current.append(chunk)
+                            x = cw + style.spaceWidth
+                        }
+                    }
+                }
             }
             if !current.isEmpty { rows.append(current.joined(separator: " ")) }
             let wrapped = rows.isEmpty ? text : rows.joined(separator: "\n")
@@ -643,10 +818,10 @@ public final class LyricsLayout {
         return result
     }
 
-    private init(lines: [LyricLine], width: CGFloat, fontScale: CGFloat = 1.0, weight: LyricFontWeightOption = .semibold) {
+    private init(lines: [LyricLine], width: CGFloat, fontScale: CGFloat = 1.0, bgScale: CGFloat = 0.70, weight: LyricFontWeightOption = .semibold) {
         self.width = width
         let resolvedFontSize = (Self.fontSize * fontScale).rounded(.toNearestOrAwayFromZero)
-        let resolvedBgFontSize = (Self.bgFontSize * fontScale).rounded(.toNearestOrAwayFromZero)
+        let resolvedBgFontSize = max(9, (resolvedFontSize * bgScale).rounded(.toNearestOrAwayFromZero))
         let resolvedMainFont = NSFont.systemFont(ofSize: resolvedFontSize, weight: weight.nsFontWeight)
         let resolvedBgFont = NSFont.systemFont(ofSize: resolvedBgFontSize, weight: weight.bgNSFontWeight)
         self.fontSize = resolvedFontSize

@@ -1277,6 +1277,7 @@ private struct PopOutLyricsContentView: View {
                             interactionFeedback: interactionFeedback,
                             isOpen: droplet.isPopOutOpen && stashedEdge == nil,
                             inkBase: nil,
+                            fontScale: droplet.popOutLyricFontSize / LyricsLayout.fontSize,
                             dragController: dragController,
                             onRetry: { droplet.controller.retryLyrics() },
                             onSeek: { droplet.controller.seek(to: $0) }
@@ -1299,6 +1300,7 @@ private struct PopOutLyricsContentView: View {
                             interactionFeedback: interactionFeedback,
                             isOpen: droplet.isPopOutOpen && stashedEdge == nil,
                             inkBase: nil,
+                            fontScale: droplet.popOutLyricFontSize / LyricsLayout.fontSize,
                             dragController: dragController,
                             onRetry: { droplet.controller.retryLyrics() },
                             onSeek: { droplet.controller.seek(to: $0) }
