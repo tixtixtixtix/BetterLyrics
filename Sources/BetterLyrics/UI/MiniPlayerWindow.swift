@@ -2166,21 +2166,28 @@ private struct MiniPlayerMorphStage: View, Animatable {
 
         let bgSat = droplet.miniPlayerBgSaturation
         let bgDark = droplet.miniPlayerBgDarkness
-        let isExpandedLightBackdrop: Bool = isMostlyExpanded && s < 0.45 && song.isLightProgressBackdrop
+        let showsArtworkBackdrop = isMostlyExpanded && s < 0.45
+        let contrast = song.miniPlayerArtworkContrast
+        let isExpandedLightBackdrop = showsArtworkBackdrop && contrast.transport
+        let hasLightTimeline = showsArtworkBackdrop && contrast.timeline
+        let hasLightHeroHeader = contrast.header
+        let hasLightHeroWaveform = contrast.waveform
         let compactNeedsGrey = !compactOnDark && song.isAccentVeryLight
-        let useGreyProgressOnWhite = isMostlyExpanded ? isExpandedLightBackdrop : compactNeedsGrey
-        let greyFill = Color(red: 0.36, green: 0.36, blue: 0.39).opacity(0.68)
+        let useGreyProgressOnWhite = isMostlyExpanded ? hasLightTimeline : compactNeedsGrey
+        let greyFill = Color(red: 0.28, green: 0.28, blue: 0.31).opacity(0.87)
         let compactFill = compactNeedsGrey ? greyFill : song.artworkAccentColor
-        let expandedFill = isExpandedLightBackdrop ? greyFill : Color.white.opacity(0.96)
+        let expandedFill = hasLightTimeline ? greyFill : Color.white.opacity(0.96)
 
         let compactTitleInk: Color = (compactOnDark ? Color.white : Color.black).opacity(song.hasTrack ? 0.96 : 0.62)
         let compactArtistInk: Color = (compactOnDark ? Color.white : Color.black).opacity(0.54)
-        let expHeroTitleInk: Color = isExpandedLightBackdrop
+        let expHeroTitleInk: Color = hasLightHeroHeader
             ? Color(red: 0.24, green: 0.24, blue: 0.27).opacity(song.hasTrack ? 0.86 : 0.62)
             : Color.white.opacity(song.hasTrack ? 0.98 : 0.68)
-        let expHeroArtistInk: Color = isExpandedLightBackdrop
+        let expHeroArtistInk: Color = hasLightHeroHeader
             ? Color(red: 0.28, green: 0.28, blue: 0.31).opacity(0.72)
             : Color.white.opacity(0.68)
+        let expHeroWaveformInk: Color = hasLightHeroWaveform
+            ? Color(red: 0.28, green: 0.28, blue: 0.31).opacity(0.82) : .white.opacity(0.68)
         let expSubTitleInk: Color = Color.white.opacity(song.hasTrack ? 0.98 : 0.68)
         let expSubArtistInk: Color = Color.white.opacity(0.68)
 
@@ -2381,9 +2388,9 @@ private struct MiniPlayerMorphStage: View, Animatable {
                         artistSize: 12.0 * sc,
                         titleInk: expHeroTitleInk,
                         artistInk: expHeroArtistInk,
-                        usePlusLighter: !isExpandedLightBackdrop,
-                        usesDarkSurface: !isExpandedLightBackdrop,
-                        useGreyOnLightBackdrop: isExpandedLightBackdrop,
+                        usePlusLighter: !hasLightHeroHeader,
+                        usesDarkSurface: !hasLightHeroHeader,
+                        useGreyOnLightBackdrop: hasLightHeroHeader,
                         explicitAlpha: 1.0,
                         scale: sc
                     )
@@ -2399,13 +2406,13 @@ private struct MiniPlayerMorphStage: View, Animatable {
                         usesPresetWaveform: song.lowPowerOptions.contains(.presetWaveform),
                         isPlaying: song.isPlaying,
                         isActive: isLiveActive,
-                        ink: expHeroArtistInk,
+                        ink: expHeroWaveformInk,
                         width: waveW,
                         height: waveH,
                         scale: sc,
                         alignment: .trailing
                     )
-                    .blendMode(isExpandedLightBackdrop ? .normal : .plusLighter)
+                    .blendMode(hasLightHeroWaveform ? .normal : .plusLighter)
                     .opacity(Double(expHeroReveal))
                     .blur(radius: expHeroBlur)
                     .offset(x: waveX, y: 276 * sc + expHeroShiftY)

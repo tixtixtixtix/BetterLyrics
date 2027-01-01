@@ -9,6 +9,13 @@ enum LyricsMotion {
     static var animation: Animation { isReduced ? .easeOut(duration: 0.15) : .spring(spring) }
 }
 
+struct MiniPlayerArtworkContrast: Equatable, Sendable {
+    var header = false
+    var waveform = false
+    var timeline = false
+    var transport = false
+}
+
 /// Supported local macOS music players observed via public Apple Events.
 public enum MediaSourceApp: String, CaseIterable, Codable, Sendable, Identifiable {
     case music
@@ -291,9 +298,8 @@ public final class LyricsPlaybackModel {
     public var artworkBlurredImage: NSImage?
     /// Official Apple Music square animated album cover video URL (`.mp4` / `.m3u8`), when available.
     public var artworkVideoURL: URL?
-    /// True strictly when the blurred bottom backdrop behind the progress bar exceeds RGB (230, 230, 230) on all 3 channels.
-    public var isLightProgressBackdrop = false
-    /// True strictly when the extracted artwork accent exceeds RGB (230, 230, 230) on all 3 channels.
+    var miniPlayerArtworkContrast = MiniPlayerArtworkContrast()
+    /// Whether the extracted accent needs a darker substitute on light glass.
     public var isAccentVeryLight = false
     public var artworkAccentColor: Color = LyricsPlaybackModel.defaultAccentColor
     public var artworkSecondaryColor: Color = LyricsPlaybackModel.defaultSecondaryAccentColor

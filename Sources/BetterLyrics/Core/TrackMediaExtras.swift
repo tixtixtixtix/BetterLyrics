@@ -21,9 +21,9 @@ enum TrackMediaExtras {
         let secondaryColor: Color
         let pixelWidth: Int
         let pixelHeight: Int
-        /// `true` only when the average sRGB behind the Expanded progress bar exceeds (230, 230, 230) on all 3 channels.
-        let isLightBottomBackdrop: Bool
-        /// `true` only when the extracted primary accent exceeds (230, 230, 230) on all 3 sRGB channels.
+        /// Whether each region of the expanded player needs dark foreground ink.
+        let contrast: MiniPlayerArtworkContrast
+        /// Whether the accent is too bright to use on light glass.
         let isAccentVeryLight: Bool
 
         var isLowResolution: Bool {
@@ -470,8 +470,8 @@ enum TrackMediaExtras {
         let pxH = cg?.height ?? Int(image.size.height)
         let (primary, secondary) = extractVibrantGradientColors(from: image)
         let blurred = makeMirroredBlurredArtwork(from: image) ?? image
-        let lightBottom = isBottomControlsBandAboveRGB230(in: blurred)
-        let accentLight = isColorAboveRGB230(primary)
+        let contrast = miniPlayerContrast(of: blurred)
+        let accentLight = accentNeedsDarkInk(primary)
         return ResolvedArtwork(
             image: image,
             blurredImage: blurred,
@@ -479,18 +479,24 @@ enum TrackMediaExtras {
             secondaryColor: secondary,
             pixelWidth: pxW,
             pixelHeight: pxH,
-            isLightBottomBackdrop: lightBottom,
+            contrast: contrast,
             isAccentVeryLight: accentLight
         )
     }
 
-    /// Samples the bottom ~28% band of the seamless upright+mirrored blurred backdrop (the exact
-    /// mirrored reflection sitting behind the Expanded progress bar and transport controls) in sRGB
-    /// 0...255 and returns `true` strictly when R > 230 AND G > 230 AND B > 230.
-    private static func isBottomControlsBandAboveRGB230(in backdropImage: NSImage) -> Bool {
-        guard let cgImage = backdropImage.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
-            return false
-        }
+    private static func linearComponent(_ v: Double) -> Double {
+        v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
+    }
+
+    private static let linearRGB = (0...255).map { linearComponent(Double($0) / 255) }
+
+    private static func luminance(_ r: Double, _ g: Double, _ b: Double) -> Double {
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    /// Checks the actual artwork bands behind the timeline and transport controls.
+    static func miniPlayerContrast(of backdropImage: NSImage) -> MiniPlayerArtworkContrast {
+        guard let cgImage = backdropImage.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return .init() }
         let width = 32
         let height = 44
         guard let ctx = CGContext(
@@ -501,41 +507,39 @@ enum TrackMediaExtras {
             bytesPerRow: width * 4,
             space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            return false
-        }
+        ) else { return .init() }
         ctx.interpolationQuality = .low
         ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
         defer { withExtendedLifetime(ctx) {} }
-        guard let pixels = ctx.data?.assumingMemoryBound(to: UInt8.self) else { return false }
+        guard let pixels = ctx.data?.assumingMemoryBound(to: UInt8.self) else { return .init() }
 
         // In CGBitmapContext memory, scanline 0 is the top of the image and scanline `height - 1`
         // is the bottom; rows 31..<43 cover the bottom ~28% behind the progress bar & controls.
-        var rSum = 0.0, gSum = 0.0, bSum = 0.0, count = 0.0
-        for row in 31..<43 {
-            for col in 2..<(width - 2) {
-                let idx = (row * width + col) * 4
-                let a = Double(pixels[idx + 3])
-                guard a > 128 else { continue }
-                let invA = 255.0 / a
-                rSum += min(255.0, Double(pixels[idx]) * invA)
-                gSum += min(255.0, Double(pixels[idx + 1]) * invA)
-                bSum += min(255.0, Double(pixels[idx + 2]) * invA)
-                count += 1
+        func needsDarkInk(_ rows: Range<Int>, _ columns: Range<Int> = 2..<30) -> Bool {
+            var bright = 0
+            var total = 0.0
+            for row in rows {
+                for col in columns {
+                    let i = (row * width + col) * 4
+                    let level = luminance(linearRGB[Int(pixels[i])], linearRGB[Int(pixels[i + 1])], linearRGB[Int(pixels[i + 2])])
+                    total += level
+                    if level >= 0.38 { bright += 1 }
+                }
             }
+            let count = Double(rows.count * columns.count)
+            return Double(bright) / count >= 0.45 || total / count >= 0.38
         }
-        guard count > 0 else { return false }
-        let avgR = rSum / count
-        let avgG = gSum / count
-        let avgB = bSum / count
-        return avgR > 230.0 && avgG > 230.0 && avgB > 230.0
+        return MiniPlayerArtworkContrast(
+            header: needsDarkInk(29..<34, 2..<23),
+            waveform: needsDarkInk(30..<34, 26..<30),
+            timeline: needsDarkInk(35..<38),
+            transport: needsDarkInk(38..<43)
+        )
     }
 
-    private static func isColorAboveRGB230(_ color: Color) -> Bool {
+    private static func accentNeedsDarkInk(_ color: Color) -> Bool {
         guard let ns = NSColor(color).usingColorSpace(.sRGB) else { return false }
-        return (ns.redComponent * 255.0) > 230.0
-            && (ns.greenComponent * 255.0) > 230.0
-            && (ns.blueComponent * 255.0) > 230.0
+        return luminance(linearComponent(ns.redComponent), linearComponent(ns.greenComponent), linearComponent(ns.blueComponent)) > 0.55
     }
 
     /// Creates a single seamless Expanded-aspect (`290:396`) blurred backdrop whose upper square is

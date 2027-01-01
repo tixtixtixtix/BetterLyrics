@@ -650,7 +650,7 @@ private struct MiniPlayerProgressSchedule: TimelineSchedule {
 
 /// Isolated leaf progress bar & tabular timestamps (`1:00` / `-2:00`) using a calm 4 Hz timeline
 /// ONLY while playing and visible. Renders a clean SOLID single color (never a gradient), and
-/// automatically switches to a crisp non-opaque grey when the backdrop exceeds RGB (230, 230, 230).
+/// switches to dark ink where bright artwork would wash out light controls.
 struct MiniPlayerProgressBar: View {
     let song: LyricsPlaybackModel
     let isActive: Bool
@@ -1114,6 +1114,7 @@ final class AutoMixIconNSView: NSView {
 
     private func setupLayers() {
         guard let root = layer else { return }
+        root.allowsGroupOpacity = true
         for ring in rings {
             ring.fillRule = .evenOdd
             root.addSublayer(ring)
@@ -1156,7 +1157,10 @@ final class AutoMixIconNSView: NSView {
             currentInk = color
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            for ring in rings { ring.fillColor = color }
+            let opaqueInk = color.copy(alpha: 1) ?? color
+            for ring in rings { ring.fillColor = opaqueInk }
+            // Apply translucency once to both rings so the intersection isn't brighter.
+            layer?.opacity = Float(color.alpha)
             CATransaction.commit()
         }
 
@@ -1171,12 +1175,14 @@ final class AutoMixIconNSView: NSView {
         let inset = thickness * currentScale
         let path = CGMutablePath()
         path.addEllipse(in: outline)
-        path.addEllipse(in: outline.insetBy(dx: inset, dy: inset))
+        // Keep the same path elements at both ends for Core Animation interpolation.
+        let hole = min(inset, diameter * 0.5 - 0.001)
+        path.addEllipse(in: outline.insetBy(dx: hole, dy: hole))
         return path
     }
 
     private func updateRingPaths() {
-        let rest = ringPath(thickness: 1.8)
+        let rest = ringPath(thickness: 2.25)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for ring in rings { ring.path = rest }
@@ -1202,8 +1208,8 @@ final class AutoMixIconNSView: NSView {
         guard rings[0].animation(forKey: "inwardPulse") == nil else { return }
 
         // Both endpoints have the exact same outer path. Only the hole changes size.
-        let thin = ringPath(thickness: 1.15)
-        let thick = ringPath(thickness: 2.8)
+        let thin = ringPath(thickness: 2.25)
+        let thick = ringPath(thickness: 5.2)
         let now = CACurrentMediaTime()
         for (i, ring) in rings.enumerated() {
             let pulse = CABasicAnimation(keyPath: "path")

@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.3.4] - 2027-01-01
+
+- Improved contrast in the expanded mini player by choosing foreground colours separately for the title, waveform, timeline, and playback controls, including on bright tinted artwork.
+- Thickened the AutoMix rings and made them pulse inward to solid circles without brightening at the overlap.
+
 ## [1.3.2] - 2026-12-31
 
 - Raised the glow limit to 300% and synced each letter’s lift to the lyric highlight.

@@ -2015,7 +2015,7 @@ public final class LyricsController {
             self.song.artworkImage = nil
             self.song.artworkBlurredImage = nil
             self.song.artworkVideoURL = nil
-            self.song.isLightProgressBackdrop = false
+            self.song.miniPlayerArtworkContrast = .init()
             self.song.isAccentVeryLight = false
             self.song.artworkAccentColor = LyricsPlaybackModel.defaultAccentColor
             self.song.artworkSecondaryColor = LyricsPlaybackModel.defaultSecondaryAccentColor
@@ -2123,7 +2123,7 @@ public final class LyricsController {
                 await MainActor.run {
                     guard let self, !Task.isCancelled, self.lastArtworkTrackKey == trackKey else { return }
                     self.song.artworkBlurredImage = earlyResolved.blurredImage
-                    self.song.isLightProgressBackdrop = earlyResolved.isLightBottomBackdrop
+                    self.song.miniPlayerArtworkContrast = earlyResolved.contrast
                     self.song.isAccentVeryLight = earlyResolved.isAccentVeryLight
                     self.song.artworkAccentColor = earlyResolved.primaryColor
                     self.song.artworkSecondaryColor = earlyResolved.secondaryColor
@@ -2150,7 +2150,7 @@ public final class LyricsController {
                 if let resolved {
                     if self.song.artworkImage !== resolved.image {
                         self.song.artworkBlurredImage = resolved.blurredImage
-                        self.song.isLightProgressBackdrop = resolved.isLightBottomBackdrop
+                        self.song.miniPlayerArtworkContrast = resolved.contrast
                         self.song.isAccentVeryLight = resolved.isAccentVeryLight
                         self.song.artworkAccentColor = resolved.primaryColor
                         self.song.artworkSecondaryColor = resolved.secondaryColor
@@ -2158,7 +2158,7 @@ public final class LyricsController {
                     }
                 } else {
                     self.song.artworkBlurredImage = nil
-                    self.song.isLightProgressBackdrop = false
+                    self.song.miniPlayerArtworkContrast = .init()
                     self.song.isAccentVeryLight = false
                     self.song.artworkAccentColor = LyricsPlaybackModel.defaultAccentColor
                     self.song.artworkSecondaryColor = LyricsPlaybackModel.defaultSecondaryAccentColor
