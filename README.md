@@ -31,6 +31,7 @@ A Droplet for [Droppy](https://getdroppy.app), built with [DroppyKit](https://ge
 - **Lyrics** controls shelf behaviour, font weight, backing vocals and held words. Glow ranges from 0% to 300%. Expand Instrumental dots to change their size, spacing and pulse.
 - **Pop-out** controls the floating lyrics window, its font size, pinning and shortcut.
 - **Mini player** controls the player size, expanded background, pinning, shortcut and playback buttons. Hold Option to use the alternate buttons.
+- **Low power** lets you choose which effects to simplify and when: always, never, with Droppy’s Low Battery Mode, or with macOS Low Power Mode. The defaults use a preset waveform, line-by-line highlights, no lyric blur or glow, still cover art and instrumental dots, and a slower progress refresh. Held lines can still lift.
 - **Sources** shows the active app and lyrics provider. Reload retries the current track. You can choose which apps to follow and open the providers’ websites and repositories.
 
 Preview plays a silent sample using the current song’s lyrics when available. The timing is illustrative and does not affect playback. If no lyrics are available, the sample uses “Amazing Grace”.

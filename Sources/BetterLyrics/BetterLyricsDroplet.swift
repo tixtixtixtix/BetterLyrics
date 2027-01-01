@@ -20,6 +20,7 @@ public enum BetterLyricsSettingsTab: String, Hashable, CaseIterable, Sendable {
     case general
     case popOut
     case miniPlayer
+    case lowPower
     case sources
 }
 
@@ -76,6 +77,8 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
     private var miniPlayerController: MiniPlayerWindowController?
     private var prefObserver: AnyCancellable?
     private var hostDefaultsObserver: NSObjectProtocol?
+    private var powerStateObserver: AnyCancellable?
+    private static let lowPowerActivationKey = "lowPower.activation"
     private var pendingPlaybackUpdate: Task<Void, Never>?
     private let layoutInvalidationSubject = PassthroughSubject<ShelfWidgetID, Never>()
 
@@ -91,6 +94,7 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
     @Published public private(set) var useThinProgressBar = false
     /// Active tab in Better Lyrics' Settings pane (supports deep-linking directly from Mini Player).
     @Published var selectedSettingsTab: BetterLyricsSettingsTab? = .general
+    @Published private(set) var isLowPowerModeActive = false
 
     // MARK: - Lifecycle
 
@@ -101,6 +105,13 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
         controller.song.instrumentalDotsConfig = instrumentalDotsConfig
         controller.song.wordWaveConfig = wordWaveConfig
         syncDroppyHostPreferences()
+        syncLowPowerOptions()
+        let notifications = NotificationCenter.default
+        powerStateObserver = notifications.publisher(for: .NSProcessInfoPowerStateDidChange)
+            .merge(with: notifications.publisher(for: Notification.Name("LowBatteryModeDidChange")))
+            .map { _ in () }
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in self?.syncLowPowerOptions() }
 
         let popOut = PopOutLyricsWindowController(droplet: self)
         self.popOutController = popOut
@@ -126,7 +137,9 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.syncDroppyHostPreferences()
+                guard let self else { return }
+                self.syncDroppyHostPreferences()
+                if self.lowPowerActivation == .followDroppy { self.syncLowPowerOptions() }
             }
         }
 
@@ -137,6 +150,11 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
                 || key == Self.miniPlayerFramePrefKey
                 || key == Self.miniPlayerWasOpenPrefKey
                 || key == Self.miniPlayerModePrefKey {
+                return
+            }
+            if key.hasPrefix("lowPower.") {
+                self.syncLowPowerOptions()
+                self.objectWillChange.send()
                 return
             }
             if key == Self.lyricFontWeightPrefKey {
@@ -234,6 +252,8 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
             NotificationCenter.default.removeObserver(hostDefaultsObserver)
             self.hostDefaultsObserver = nil
         }
+        powerStateObserver?.cancel()
+        powerStateObserver = nil
         // Preserve `popout.wasOpen` & `miniplayer.wasOpen` on shutdown so windows restore on relaunch.
         popOutController?.teardownForDeactivate()
         popOutController = nil
@@ -246,7 +266,44 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
         isPopOutOpen = false
         isMiniPlayerOpen = false
         isShelfCollapsed = false
+        isLowPowerModeActive = false
+        controller.song.lowPowerOptions = []
         host = nil
+    }
+
+    var lowPowerActivation: LowPowerActivation {
+        let raw = host?.preferences.value(forKey: Self.lowPowerActivationKey, default: LowPowerActivation.followMacOS.rawValue)
+        return raw.flatMap(LowPowerActivation.init(rawValue:)) ?? .followMacOS
+    }
+
+    func setLowPowerActivation(_ activation: LowPowerActivation) {
+        host?.preferences.setValue(activation.rawValue, forKey: Self.lowPowerActivationKey)
+    }
+
+    private func syncLowPowerOptions() {
+        guard host != nil else { return }
+        let active: Bool = switch lowPowerActivation {
+        case .always: true
+        case .never: false
+        case .followDroppy: LowPowerActivation.isDroppyLowBatteryModeActive(macOSLowPower: ProcessInfo.processInfo.isLowPowerModeEnabled)
+        case .followMacOS: ProcessInfo.processInfo.isLowPowerModeEnabled
+        }
+        let options: Set<LowPowerOption> = active ? Set(LowPowerOption.allCases.filter { isLowPowerOptionEnabled($0) }) : []
+        if controller.song.lowPowerOptions != options { controller.song.lowPowerOptions = options }
+        if isLowPowerModeActive != active { isLowPowerModeActive = active }
+    }
+
+    private func isLowPowerOptionEnabled(_ option: LowPowerOption) -> Bool {
+        host?.preferences.value(forKey: option.preferenceKey, default: true) ?? true
+    }
+
+    func lowPowerOptionBinding(_ option: LowPowerOption) -> Binding<Bool> {
+        Binding(
+            get: { self.isLowPowerOptionEnabled(option) },
+            set: { value in
+                self.host?.preferences.setValue(value, forKey: option.preferenceKey)
+            }
+        )
     }
 
     private func updateShelfCollapseState() {
@@ -775,6 +832,7 @@ extension BetterLyricsDroplet: SettingsPaneProviding {
             SettingsSearchEntry(title: "Mini player", keywords: ["window", "scale", "size", "lyrics", "font", "float", "always on top", "shortcut"]),
             SettingsSearchEntry(title: "Mini player background", keywords: ["saturation", "darkness", "color", "rim", "highlight", "waveform"]),
             SettingsSearchEntry(title: "Mini player buttons", keywords: ["controls", "side", "option", "favorite", "up next", "shuffle", "repeat"]),
+            SettingsSearchEntry(title: "Low power", keywords: ["battery", "energy", "waveform", "glow", "animation", "line sync"]),
             SettingsSearchEntry(title: "Sources", keywords: ["apple music", "spotify", "kaset", "kasetplus", "automation", "access", "active player"]),
             SettingsSearchEntry(title: "Reload lyrics", keywords: ["sources", "refresh", "retry", "cache"]),
             SettingsSearchEntry(title: "Lyrics providers", keywords: ["sources", "credits", "unison", "better lyrics", "lyricsplus", "lrclib", "attribution"]),

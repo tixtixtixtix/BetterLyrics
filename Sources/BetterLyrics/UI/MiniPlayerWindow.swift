@@ -179,6 +179,7 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         var onScrollGestureDelta: ((CGFloat, NSEvent.Phase, Bool, TimeInterval) -> Void)?
         var onMagnifyGesture: ((CGFloat, NSEvent.Phase, TimeInterval) -> Void)?
         var onOptionModifierChanged: ((Bool) -> Void)?
+        private var scrollResizesPlayer: Bool?
 
         override var canBecomeKey: Bool { true }
         override var canBecomeMain: Bool { false }
@@ -207,19 +208,27 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
             case .flagsChanged, .leftMouseDown, .mouseMoved:
                 onOptionModifierChanged?(event.modifierFlags.contains(.option))
             case .scrollWheel:
-                if isGestureAllowed?() ?? true {
-                    let pt = event.locationInWindow
-                    if !(isScrollRegionAtPoint?(pt) ?? false) {
-                        if event.momentumPhase == [] {
-                            let physicalUp = event.isDirectionInvertedFromDevice
-                                ? -event.scrollingDeltaY
-                                : event.scrollingDeltaY
-                            let raw = event.hasPreciseScrollingDeltas ? physicalUp : (physicalUp * 18.0)
-                            onScrollGestureDelta?(raw, event.phase, event.hasPreciseScrollingDeltas, event.timestamp)
-                            return
-                        } else {
-                            return
-                        }
+                if event.momentumPhase != [] {
+                    let consume = scrollResizesPlayer == true
+                    if event.momentumPhase.contains(.ended) || event.momentumPhase.contains(.cancelled) {
+                        scrollResizesPlayer = nil
+                    }
+                    if consume { return }
+                } else {
+                    let phase = event.phase
+                    let resizeAtPointer = (isGestureAllowed?() ?? true)
+                        && !(isScrollRegionAtPoint?(event.locationInWindow) ?? false)
+                    if phase != [] && (phase.contains(.began) || phase.contains(.mayBegin) || scrollResizesPlayer == nil) {
+                        scrollResizesPlayer = resizeAtPointer
+                    }
+                    // Keep a trackpad sequence with its original target, even if the
+                    // player's card changes size under the pointer during the gesture.
+                    let shouldResize = phase == [] ? resizeAtPointer : scrollResizesPlayer == true
+                    if shouldResize {
+                        let delta = event.scrollingDeltaY * (event.isDirectionInvertedFromDevice ? -1 : 1)
+                        let raw = event.hasPreciseScrollingDeltas ? delta : delta * 18
+                        onScrollGestureDelta?(raw, phase, event.hasPreciseScrollingDeltas, event.timestamp)
+                        return
                     }
                 }
             case .magnify:
@@ -834,31 +843,29 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
             return
         }
 
-        if phase == .began || (!isInteractiveGestureActive && (phase == .changed || phase == [])) {
-            beginInteractiveMorphGesture(timestamp: timestamp)
-        }
-        if phase == .ended || phase == .cancelled {
+        if phase.contains(.ended) || phase.contains(.cancelled) {
             finishInteractiveMorphGesture()
             return
         }
+        guard phase == [] || phase.contains(.began) || phase.contains(.changed) else { return }
+        if !isInteractiveGestureActive { beginInteractiveMorphGesture(timestamp: timestamp) }
 
         // Balance finger travel proportionally across Mini↔Compact (82pt) vs Compact↔Expanded (242pt).
         let tierSpan: CGFloat = presentationState.morphLevel < 1.0 ? 105.0 : 175.0
         let morphDelta = deltaY / (tierSpan * presentationState.scale)
         applyInteractiveMorphDelta(morphDelta, timestamp: timestamp)
-        scheduleGestureIdleFinish()
+        if phase == [] { scheduleGestureIdleFinish() }
     }
 
     private func handleMagnifyGesture(magnification: CGFloat, phase: NSEvent.Phase, timestamp: TimeInterval) {
-        if phase == .began || (!isInteractiveGestureActive && phase == .changed) {
-            beginInteractiveMorphGesture(timestamp: timestamp)
-        }
-        if phase == .ended || phase == .cancelled {
+        if phase.contains(.ended) || phase.contains(.cancelled) {
             finishInteractiveMorphGesture()
             return
         }
+        guard phase == [] || phase.contains(.began) || phase.contains(.changed) else { return }
+        if !isInteractiveGestureActive { beginInteractiveMorphGesture(timestamp: timestamp) }
         applyInteractiveMorphDelta(magnification * 3.8, timestamp: timestamp)
-        scheduleGestureIdleFinish()
+        if phase == [] { scheduleGestureIdleFinish() }
     }
 
     private func stepDiscrete(grow: Bool) {
@@ -2233,7 +2240,7 @@ private struct MiniPlayerMorphStage: View, Animatable {
             // Persistent Single Full-Bleed Undistorted Album Artwork (Static + Animated Cover Video)
             ProgressiveFadeArtworkView(
                 image: song.artworkImage,
-                videoURL: song.artworkVideoURL,
+                videoURL: song.lowPowerOptions.contains(.staticArtwork) ? nil : song.artworkVideoURL,
                 isPlaying: song.isPlaying,
                 isActive: isLiveActive,
                 cornerRadius: artR,
@@ -2281,6 +2288,14 @@ private struct MiniPlayerMorphStage: View, Animatable {
                     .opacity(overlayAlpha)
                     .offset(x: 0, y: 70 * sc + overlaySlideY)
                     .allowsHitTesting(overlayAlpha > 0.6 && !isStashed)
+
+                    // Keep the full header in front of the native lyrics hit-testing view.
+                    // Stop at the viewport edge so lyric clicks and scrolling still work.
+                    if let controller, submode == .lyrics, overlayAlpha > 0.6, !isStashed {
+                        MiniPlayerDragCatcher(controller: controller)
+                            .frame(width: cardW, height: 70 * sc + overlaySlideY)
+                            .zIndex(1)
+                    }
                 }
 
                 // STATIONARY HEADER SLOT 1: Mini & Compact (drifts up while fading & blurring out into Expanded)
@@ -2307,6 +2322,7 @@ private struct MiniPlayerMorphStage: View, Animatable {
                     ZStack {
                         MiniPlayerActivityIndicatorView(
                             isAutoMixing: song.isAutoMixing,
+                            usesPresetWaveform: song.lowPowerOptions.contains(.presetWaveform),
                             isPlaying: song.isPlaying,
                             isActive: isLiveActive,
                             ink: compactFill,
@@ -2380,6 +2396,7 @@ private struct MiniPlayerMorphStage: View, Animatable {
 
                     MiniPlayerActivityIndicatorView(
                         isAutoMixing: song.isAutoMixing,
+                        usesPresetWaveform: song.lowPowerOptions.contains(.presetWaveform),
                         isPlaying: song.isPlaying,
                         isActive: isLiveActive,
                         ink: expHeroArtistInk,
@@ -2419,6 +2436,7 @@ private struct MiniPlayerMorphStage: View, Animatable {
 
                     MiniPlayerActivityIndicatorView(
                         isAutoMixing: song.isAutoMixing,
+                        usesPresetWaveform: song.lowPowerOptions.contains(.presetWaveform),
                         isPlaying: song.isPlaying,
                         isActive: isLiveActive,
                         ink: expSubArtistInk,

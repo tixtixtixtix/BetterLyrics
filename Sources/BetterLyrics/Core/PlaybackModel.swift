@@ -306,6 +306,14 @@ public final class LyricsPlaybackModel {
     public var bgLyricFontScale: CGFloat = 0.70
     public var instrumentalDotsConfig = InstrumentalDotsConfig()
     public var wordWaveConfig = LyricWordWaveConfig()
+    var lowPowerOptions: Set<LowPowerOption> = []
+
+    var renderedWordWaveConfig: LyricWordWaveConfig {
+        var config = wordWaveConfig
+        if lowPowerOptions.contains(.noLyricGlow) { config.glowIntensity = 0 }
+        return config
+    }
+
     public var permissionDeniedSources: Set<MediaSourceApp> = []
 
     /// Monotonic counter incremented whenever `lyrics` changes (avoids string-key hashing on hot paths).

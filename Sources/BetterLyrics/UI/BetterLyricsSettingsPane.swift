@@ -23,6 +23,7 @@ struct BetterLyricsSettingsPane: View {
                     DropletGlassTabBarItem(id: BetterLyricsSettingsTab.general, title: "Lyrics", systemImage: "quote.bubble", showsTitle: true),
                     DropletGlassTabBarItem(id: .popOut, title: "Pop-out", systemImage: "macwindow", showsTitle: true),
                     DropletGlassTabBarItem(id: .miniPlayer, title: "Mini player", systemImage: "play.rectangle", showsTitle: true),
+                    DropletGlassTabBarItem(id: .lowPower, title: "Low power", systemImage: "battery.25percent", showsTitle: true),
                     DropletGlassTabBarItem(id: .sources, title: "Sources", systemImage: "music.note.list", showsTitle: true, badge: blockedSources.count),
                 ],
                 selection: $droplet.selectedSettingsTab
@@ -30,7 +31,7 @@ struct BetterLyricsSettingsPane: View {
             .frame(maxWidth: .infinity)
             .listRowBackground(Color.clear)
 
-            if tab != .sources {
+            if tab != .sources && tab != .lowPower {
                 SettingsLyricsPreview(droplet: droplet, tab: tab)
                     .listRowInsets(EdgeInsets())
                     .listRowBackground(Color.clear)
@@ -44,8 +45,29 @@ struct BetterLyricsSettingsPane: View {
             case .miniPlayer:
                 windowSettings
                 miniPlayerSettings
+            case .lowPower:
+                lowPowerSettings
             case .sources:
                 sourceSettings
+            }
+        }
+    }
+
+    private var lowPowerSettings: some View {
+        DropletSettingsSection {
+            settingsSectionHeader(droplet.isLowPowerModeActive ? "Low power is active" : "Low power is inactive")
+        } content: {
+            DropletSettingsCard {
+                settingsUnifiedPickerRow(
+                    title: "Enable low power", subtitle: "Choose when these adjustments apply.",
+                    options: LowPowerActivation.allCases, groupPosition: .middle,
+                    isSelected: { $0 == droplet.lowPowerActivation }, action: droplet.setLowPowerActivation
+                ) { option, selected, enabled in
+                    settingsUnifiedSegmentLabel(icon: option.icon, title: option.title, isSelected: selected, isEnabled: enabled)
+                }
+                ForEach(LowPowerOption.allCases) { option in
+                    DropletToggleRow(title: option.title, subtitle: option.subtitle, isOn: droplet.lowPowerOptionBinding(option))
+                }
             }
         }
     }

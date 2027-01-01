@@ -446,9 +446,20 @@ struct LyricRow: View {
     private var transitionAnim: Animation { LyricsMotion.isReduced ? .easeOut(duration: 0.14) : .easeOut(duration: 0.36) }
 
     var body: some View {
+        if song.lowPowerOptions.contains(.sharpLyrics) {
+            row
+        } else {
+            row.blur(radius: blurRadius)
+                .animation(transitionAnim, value: blurRadius)
+        }
+    }
+
+    private var usesSentenceHighlight: Bool { song.lowPowerOptions.contains(.sentenceLyrics) }
+
+    private var row: some View {
         VStack(alignment: .leading, spacing: LyricsLayout.bgTopGap) {
             if let main = placed.main {
-                if synced, !main.spans.isEmpty {
+                if synced, !usesSentenceHighlight, !main.spans.isEmpty {
                     WordSyncedBlockView(
                         song: song,
                         block: main,
@@ -476,13 +487,14 @@ struct LyricRow: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(width: contentWidth, alignment: frameAlignment)
                         .animation(transitionAnim, value: opacity)
+                        .modifier(sentenceLift(main))
                 }
             }
 
             if let bg = placed.background {
                 let litAlpha = placed.isBackgroundOnly ? 0.84 : 0.78
                 let bgInactive = opacity * (placed.isBackgroundOnly ? 0.86 : 0.76)
-                if synced, !bg.spans.isEmpty {
+                if synced, !usesSentenceHighlight, !bg.spans.isEmpty {
                     WordSyncedBlockView(
                         song: song,
                         block: bg,
@@ -510,12 +522,52 @@ struct LyricRow: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(width: contentWidth, alignment: frameAlignment)
                         .animation(transitionAnim, value: opacity)
+                        .modifier(sentenceLift(bg))
                 }
             }
         }
         .frame(width: contentWidth, alignment: frameAlignment)
-        .blur(radius: blurRadius)
-        .animation(transitionAnim, value: blurRadius)
+    }
+
+    private func sentenceLift(_ block: PlacedBlock) -> SentenceLyricLift {
+        let inactive = SentenceLyricLift(height: 0, glow: .clear, showsGlow: false, isActive: false)
+        guard synced, usesSentenceHighlight, !LyricsMotion.isReduced else { return inactive }
+        let wave = song.renderedWordWaveConfig
+        guard wave.enabled, block.spans.contains(where: { $0.span.end - $0.span.start >= wave.minDuration }) else {
+            return inactive
+        }
+        return SentenceLyricLift(
+            height: wave.waveHeight,
+            glow: (inkBase ?? .white).opacity(wave.glowIntensity / LyricWordWaveConfig.maxGlow),
+            showsGlow: wave.glowIntensity > 0.005,
+            isActive: isCurrent && isOpen && song.isPlaying
+        )
+    }
+}
+
+/// Keep a single lift on held lines without animating a layer for every letter.
+private struct SentenceLyricLift: ViewModifier {
+    let height: CGFloat
+    let glow: Color
+    let showsGlow: Bool
+    let isActive: Bool
+
+    func body(content: Content) -> some View {
+        if height > 0 || showsGlow {
+            content.keyframeAnimator(initialValue: CGFloat.zero, trigger: isActive) { view, pulse in
+                if showsGlow {
+                    view.offset(y: isActive ? -height * pulse : 0)
+                        .shadow(color: glow.opacity(isActive ? pulse : 0), radius: 4)
+                } else {
+                    view.offset(y: isActive ? -height * pulse : 0)
+                }
+            } keyframes: { _ in
+                CubicKeyframe(CGFloat(1), duration: 0.20)
+                CubicKeyframe(CGFloat.zero, duration: 0.38)
+            }
+        } else {
+            content
+        }
     }
 }
 
@@ -868,7 +920,7 @@ private struct WordSyncedBlockView: View {
         let isPlaying = isCurrent ? song.isPlaying : false
         let playbackRate = isCurrent ? song.playbackRate : 1.0
         let syncToken = isCurrent ? (song.seekRevision &* 31 &+ song.clockRevision) : 0
-        let wordWaveConfig = song.wordWaveConfig
+        let wordWaveConfig = song.renderedWordWaveConfig
 
         WordSyncedBlockRepresentable(
             song: song,
@@ -2412,7 +2464,8 @@ struct InstrumentalProgressDotsView: View {
         let baseColor: Color = inkBase ?? (scheme == .dark ? .white : .black)
         let resolved = baseColor.resolve(in: env)
         let cgColor = resolved.cgColor
-        let syncToken = song.seekRevision &* 31 &+ song.clockRevision
+        let shouldAnimate = !song.lowPowerOptions.contains(.stillInstrumentalDots)
+        let syncToken = shouldAnimate ? song.seekRevision &* 31 &+ song.clockRevision : 0
         let maxScale = 1.0 + CGFloat(config.pulseIntensity)
         let totalW = (config.dot1Size + config.dot2Size + config.dot3Size) + config.spacing * 2 + config.maxDotSize * CGFloat(config.pulseIntensity)
         let totalH = max(8, config.maxDotSize * maxScale)
@@ -2423,8 +2476,8 @@ struct InstrumentalProgressDotsView: View {
             config: config,
             cgColor: cgColor,
             isOpen: isOpen,
-            isPlaying: song.isPlaying,
-            playbackRate: song.playbackRate,
+            isPlaying: shouldAnimate && song.isPlaying,
+            playbackRate: shouldAnimate ? song.playbackRate : 1,
             syncToken: syncToken
         )
         .frame(width: totalW, height: totalH)

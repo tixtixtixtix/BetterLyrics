@@ -110,10 +110,11 @@ final class PopOutSpringAnimator: NSObject {
         let now = CACurrentMediaTime()
         let rawDt = now - lastTime
         lastTime = now
-        let dt = CGFloat(min(1.0 / 30.0, max(1.0 / 240.0, rawDt > 0 ? rawDt : (1.0 / 120.0))))
+        let dt = CGFloat(min(1.0 / 15.0, max(1.0 / 240.0, rawDt > 0 ? rawDt : (1.0 / 120.0))))
 
-        // 4 symplectic sub-steps per VSync frame for rock-solid, refresh-rate-independent spring motion.
-        let subSteps = 4
+        // Step through the elapsed time instead of slowing the spring when Low Power Mode
+        // delivers fewer frames. Keep each integration step as small as before.
+        let subSteps = max(4, Int(ceil(dt * 120)))
         let subDt = dt / CGFloat(subSteps)
         let k = stiffness
         let c = damping

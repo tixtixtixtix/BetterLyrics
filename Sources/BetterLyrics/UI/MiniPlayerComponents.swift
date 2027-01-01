@@ -639,9 +639,10 @@ struct ExplicitBadgeView: View {
 
 private struct MiniPlayerProgressSchedule: TimelineSchedule {
     let isRunning: Bool
+    let interval: TimeInterval
 
     func entries(from startDate: Date, mode: TimelineScheduleMode) -> some Sequence<Date> {
-        PeriodicTimelineSchedule(from: startDate, by: 0.25)
+        PeriodicTimelineSchedule(from: startDate, by: interval)
             .entries(from: startDate, mode: mode)
             .prefix(isRunning ? Int.max : 0)
     }
@@ -676,7 +677,8 @@ struct MiniPlayerProgressBar: View {
         let _ = song.length
 
         let isTicking = song.isPlaying && isActive && !isScrubbing
-        TimelineView(MiniPlayerProgressSchedule(isRunning: isTicking)) { timeline in
+        let interval = song.lowPowerOptions.contains(.slowerTimeline) ? 1.0 : 0.25
+        TimelineView(MiniPlayerProgressSchedule(isRunning: isTicking, interval: interval)) { timeline in
             let duration = max(0, song.length)
             let livePos = song.position(at: isTicking ? timeline.date : .now)
             let displayPos = isScrubbing ? (scrubFraction * duration) : livePos
@@ -1226,6 +1228,7 @@ final class AutoMixIconNSView: NSView {
 /// while releasing the CoreAudio spectrum tap immediately when AutoMix engages for 0% idle CPU).
 struct MiniPlayerActivityIndicatorView: View {
     let isAutoMixing: Bool
+    let usesPresetWaveform: Bool
     let isPlaying: Bool
     let isActive: Bool
     let ink: Color
@@ -1235,21 +1238,27 @@ struct MiniPlayerActivityIndicatorView: View {
     var alignment: Alignment = .trailing
 
     var body: some View {
-        let reduced = LyricsMotion.isReduced
+        let reduced = LyricsMotion.isReduced || usesPresetWaveform
         let morphAnim: Animation = reduced
             ? .easeOut(duration: 0.18)
             : .spring(response: 0.44, dampingFraction: 0.86)
 
         ZStack(alignment: alignment) {
-            LiveWaveformView(
-                isPlaying: isPlaying,
-                isActive: isActive && !isAutoMixing,
-                ink: ink,
-                barCount: 6,
-                barWidth: 2.0 * scale,
-                barSpacing: 1.65 * scale,
-                maxHeight: 14.5 * scale
-            )
+            Group {
+                if usesPresetWaveform {
+                    PresetMiniPlayerWaveform(isPlaying: isPlaying, ink: ink, scale: scale)
+                } else {
+                    LiveWaveformView(
+                        isPlaying: isPlaying,
+                        isActive: isActive && !isAutoMixing,
+                        ink: ink,
+                        barCount: 6,
+                        barWidth: 2.0 * scale,
+                        barSpacing: 1.65 * scale,
+                        maxHeight: 14.5 * scale
+                    )
+                }
+            }
             .frame(width: width, height: height)
             .opacity(isAutoMixing ? 0.0 : 1.0)
             .scaleEffect(reduced ? 1.0 : (isAutoMixing ? 0.72 : 1.0))
@@ -1257,7 +1266,7 @@ struct MiniPlayerActivityIndicatorView: View {
 
             AutoMixIconView(
                 isPlaying: isPlaying,
-                isActive: isActive && isAutoMixing,
+                isActive: isActive && isAutoMixing && !usesPresetWaveform,
                 ink: ink,
                 scale: scale
             )
@@ -1268,7 +1277,24 @@ struct MiniPlayerActivityIndicatorView: View {
         .frame(width: width, height: height, alignment: alignment)
         .animation(morphAnim, value: isAutoMixing)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(isAutoMixing ? "Track transition" : "Audio visualizer")
+        .accessibilityLabel(isAutoMixing ? "Track transition" : usesPresetWaveform ? (isPlaying ? "Playing" : "Paused") : "Audio visualizer")
+    }
+}
+
+private struct PresetMiniPlayerWaveform: View {
+    private static let heights: [CGFloat] = [5, 9.5, 14.5, 11, 7.5, 4.5]
+    let isPlaying: Bool
+    let ink: Color
+    let scale: CGFloat
+
+    var body: some View {
+        HStack(spacing: 1.65 * scale) {
+            ForEach(Self.heights.indices, id: \.self) { index in
+                Capsule()
+                    .fill(ink)
+                    .frame(width: 2 * scale, height: (isPlaying ? Self.heights[index] : 2) * scale)
+            }
+        }
     }
 }
 
