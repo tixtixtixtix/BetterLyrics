@@ -89,9 +89,12 @@ final class MiniPlayerPresentationState {
     /// `false` when above the screen midpoint (lyrics grow below compact controls).
     var compactLyricsAbove = true
     var stashedEdge: PopOutStashEdge?
-    var lastStashEdge: PopOutStashEdge = .left
+    /// Set while the player and pill share a canvas, including the drag before release.
+    var stashPreviewEdge: PopOutStashEdge?
+    var stashProgress: CGFloat = 0
     var isHoveringStashTab = false
     var isStashAnimating = false
+    var stashTabScale: CGFloat = 1
     var isOptionHeld = false
     var isSurfaceVisible = false
     /// `true` while enabled but automatically collapsed/hidden because nothing is currently playing.
@@ -153,10 +156,6 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
     private static let modePrefKey = BetterLyricsDroplet.miniPlayerModePrefKey
 
     static let shadowPad: CGFloat = 36
-    static let stashVisibleWidth: CGFloat = 42
-    static let stashOffscreenBleed: CGFloat = 20
-    static let stashTabWidth: CGFloat = stashVisibleWidth + stashOffscreenBleed
-    static let stashTabHeight: CGFloat = 112
     private static let pipEdgeMargin: CGFloat = 16
     private static let dockEdgeMargin: CGFloat = 10
 
@@ -180,6 +179,7 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         var onMagnifyGesture: ((CGFloat, NSEvent.Phase, TimeInterval) -> Void)?
         var onOptionModifierChanged: ((Bool) -> Void)?
         private var scrollResizesPlayer: Bool?
+        var usesStashCanvas = false
 
         override var canBecomeKey: Bool { true }
         override var canBecomeMain: Bool { false }
@@ -187,6 +187,7 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         override func performZoom(_ sender: Any?) {}
 
         override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+            if usesStashCanvas { return frameRect }
             guard let targetScreen = screen ?? self.screen ?? NSScreen.main else { return frameRect }
             let pad = MiniPlayerWindowController.shadowPad
             var rect = frameRect
@@ -245,6 +246,7 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
 
     private weak var droplet: BetterLyricsDroplet?
     private var window: MiniPlayerPanel?
+    private var playerCanvas: NSView?
     let presentationState = MiniPlayerPresentationState()
     private let browseState = LyricsBrowseState()
     private let interactionFeedback = LyricsInteractionFeedback()
@@ -274,10 +276,11 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
     private var dragVelocity: CGPoint = .zero
     private(set) var isDragging = false
 
-    private var stashInitialOrigin: NSPoint?
+    private var stashInitialTab: NSRect?
     private var stashInitialScreen: NSPoint?
-    private var stashDidDrag = false
+    private var stashMotionFallback: DispatchWorkItem?
     private var unstashedCardRect: NSRect?
+    private var stashLayout: MiniPlayerStashLayout { .init(scale: presentationState.stashTabScale) }
 
     // Continuous interactive gesture scrubbing state
     private var isInteractiveGestureActive = false
@@ -350,6 +353,7 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
 
         restoreSavedMode()
         presentationState.scale = droplet.miniPlayerScale
+        presentationState.stashTabScale = droplet.miniPlayerStashScale
         presentationState.stashedEdge = nil
         presentationState.isHoveringStashTab = false
         presentationState.isOptionHeld = NSEvent.modifierFlags.contains(.option)
@@ -414,6 +418,7 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         container.autoresizingMask = [.width, .height]
         hosting.frame = container.bounds
         container.addSubview(hosting)
+        playerCanvas = container
         win.contentView = container
 
         window = win
@@ -448,6 +453,8 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         idleOrderOutWorkItem = nil
         pendingTargetCardRect = nil
         isInteractiveGestureActive = false
+        stashMotionFallback?.cancel()
+        stashMotionFallback = nil
         springAnimator.stop()
         setWindowHovered(false)
 
@@ -458,11 +465,16 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
             unstashedCardRect = nil
             presentationState.stashedEdge = nil
             presentationState.isHoveringStashTab = false
+            presentationState.isStashAnimating = false
+            presentationState.stashPreviewEdge = nil
+            presentationState.stashProgress = 0
+            resetDragState()
             presentationState.isCollapsedForIdle = false
             win.delegate = nil
             win.orderOut(nil)
             win.contentView = nil
             window = nil
+            playerCanvas = nil
         }
 
         browseState.cancelTimers()
@@ -477,6 +489,8 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
 
     func handlePlaybackStateChanged() {
         guard isUserEnabled, let song = droplet?.controller.song else { return }
+        // The docked pill is still a control when playback stops, not an idle window.
+        if presentationState.stashedEdge != nil { return }
 
         if song.hasTrack && song.isPlaying {
             idleCollapseWorkItem?.cancel()
@@ -507,7 +521,8 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
     private func scheduleIdleCollapse(after delay: TimeInterval) {
         idleCollapseWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
-            guard let self, self.isUserEnabled, !self.shouldBeVisibleForPlayback, !self.isWindowHovered else { return }
+            guard let self, self.isUserEnabled, self.presentationState.stashedEdge == nil,
+                  !self.shouldBeVisibleForPlayback, !self.isWindowHovered else { return }
             self.collapseForIdleNow()
         }
         idleCollapseWorkItem = item
@@ -569,9 +584,19 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         applyFloatingBehavior(to: window, alwaysOnTop: alwaysOnTop)
     }
 
-    /// Updates the Mini Player's live size cleanly while anchoring to its nearest screen corner
-    /// whenever the user drags the Size slider in Settings.
+    /// Resizes the docked pill while keeping its inner screen margin fixed.
+    func updateStashSizePreference(_ newScale: CGFloat) {
+        guard !presentationState.isStashAnimating, !isDragging, presentationState.stashTabScale != newScale else { return }
+        let oldTab = window?.frame.insetBy(dx: Self.shadowPad, dy: Self.shadowPad)
+        presentationState.stashTabScale = newScale
+        guard let win = window, let edge = presentationState.stashedEdge, let oldTab,
+              let screen = screenFor(rect: oldTab, fallbackWindow: win) else { return }
+        let newTab = stashLayout.parkedTab(on: screen.visibleFrame, centeredAt: oldTab.midY, edge: edge)
+        setStashCanvas(newTab, on: win)
+    }
+
     func updateScalePreference(_ newScale: CGFloat) {
+        guard !presentationState.isStashAnimating else { return }
         let clamped = min(1.35, max(0.75, newScale))
         guard abs(presentationState.scale - clamped) > 0.001 else { return }
         finishPendingCanvasTrim()
@@ -1168,7 +1193,31 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
             if targetWinOrigin.y > maxWinY { targetWinOrigin.y = maxWinY }
             if targetWinOrigin.y < minWinY { targetWinOrigin.y = minWinY }
         }
-        win.setFrameOrigin(targetWinOrigin)
+        let cardOrigin = NSPoint(x: targetWinOrigin.x + Self.shadowPad, y: targetWinOrigin.y + Self.shadowPad)
+        let card = NSRect(origin: cardOrigin, size: presentationState.lockedTargetSize)
+        updateStashPreview(for: card, on: activeScreen, window: win)
+    }
+
+    private func updateStashPreview(for card: NSRect, on screen: NSScreen?, window win: NSWindow) {
+        // The drag remains in player coordinates. Add room on the inward side only
+        // when crossing an outside edge, without replacing the active drag view.
+        var edge: PopOutStashEdge?
+        var overhang: CGFloat = 0
+        if let screen {
+            let left = screen.frame.minX - card.minX
+            let right = card.maxX - screen.frame.maxX
+            let side: PopOutStashEdge = left > right ? .left : .right
+            overhang = max(left, right)
+            if overhang > 0, !hasAdjacentScreen(from: screen, side: side) { edge = side }
+        }
+        let rect = edge.map { stashLayout.stage(aroundBody: card, edge: $0) } ?? card
+        if presentationState.stashPreviewEdge != edge {
+            presentationState.stashPreviewEdge = edge
+            setStashCanvas(rect, on: win)
+        } else {
+            win.setFrameOrigin(windowRect(forCardRect: rect).origin)
+        }
+        presentationState.stashProgress = edge == nil ? 0 : min(1, overhang / (card.width * 0.4))
     }
 
     func endDrag(with event: NSEvent) {
@@ -1181,17 +1230,22 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         let idle = max(0, event.timestamp - dragLastTime)
         let decay: CGFloat = idle > 0.10 ? 0 : CGFloat(exp(-idle * 24.0))
         let releaseVelocity = CGPoint(x: dragVelocity.x * decay, y: dragVelocity.y * decay)
-        let movedDist = hypot(win.frame.origin.x - startOrigin.x, win.frame.origin.y - startOrigin.y)
         let cardNow = currentVisualCardRect(on: win)
+        let origin = windowRect(forCardRect: cardNow).origin
+        let movedDist = hypot(origin.x - startOrigin.x, origin.y - startOrigin.y)
         resetDragState()
 
-        guard movedDist >= 2.0 else { return }
-
-        if let stashEdge = detectStashEdge(forCardRect: cardNow, velocity: releaseVelocity, holdFree: holdFree, on: win) {
+        if movedDist >= 2, let stashEdge = detectStashEdge(forCardRect: cardNow, velocity: releaseVelocity, holdFree: holdFree, on: win) {
             stash(window: win, cardRect: cardNow, velocity: releaseVelocity, to: stashEdge)
             return
         }
 
+        if presentationState.stashPreviewEdge != nil {
+            presentationState.stashPreviewEdge = nil
+            setStashCanvas(cardNow, on: win)
+            animateStashProgress(to: 0)
+        }
+        guard movedDist >= 2 else { return }
         if holdFree {
             updateCompactLyricsDirection(forCardRect: cardNow, on: win, animated: true)
             updateSnappedAnchors(forCardRect: cardNow, on: win)
@@ -1203,150 +1257,113 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
     }
 
     func beginStashInteraction(with event: NSEvent) {
-        guard let win = window else { return }
+        guard let win = window, presentationState.stashedEdge != nil, !presentationState.isStashAnimating else { return }
         springAnimator.stop()
-        stashInitialOrigin = win.frame.origin
-        stashInitialScreen = NSEvent.mouseLocation
-        stashDidDrag = false
+        stashInitialTab = win.frame.insetBy(dx: Self.shadowPad, dy: Self.shadowPad)
+        let point = NSEvent.mouseLocation
+        stashInitialScreen = point
+        dragLastScreen = point
+        dragLastTime = event.timestamp
+        dragVelocity = .zero
         isDragging = true
     }
 
-    func updateStashInteraction(with event: NSEvent) {
-        guard let win = window,
-              let edge = presentationState.stashedEdge,
-              let initialOrigin = stashInitialOrigin,
-              let initialScreen = stashInitialScreen else {
-            return
+    func updateStashInteraction(at current: NSPoint, timestamp: TimeInterval) {
+        guard let win = window, let edge = presentationState.stashedEdge,
+              let tab = stashInitialTab, let start = stashInitialScreen,
+              let screen = screenFor(rect: tab, fallbackWindow: win) else { return }
+        let delta = CGPoint(x: current.x - start.x, y: current.y - start.y)
+        let firstPull = presentationState.stashPreviewEdge == nil
+        guard !firstPull || hypot(delta.x, delta.y) >= 4 else { return }
+        let dt = timestamp - dragLastTime
+        if let previous = dragLastScreen, dt > 0.001, dt < 0.25 {
+            dragVelocity.x = dragVelocity.x * 0.45 + (current.x - previous.x) / dt * 0.55
+        } else {
+            dragVelocity.x = 0
         }
-        let current = NSEvent.mouseLocation
-        let dx = current.x - initialScreen.x
-        let dy = current.y - initialScreen.y
-        if hypot(dx, dy) >= 4.0 {
-            stashDidDrag = true
-        }
-        let pulledInward = (edge == .right && dx <= -20) || (edge == .left && dx >= 20)
-        if pulledInward {
-            stashInitialOrigin = nil
-            stashInitialScreen = nil
-            stashDidDrag = false
-            isDragging = false
-            unstash()
-            return
-        }
-        let cardNow = currentVisualCardRect(on: win)
-        if let screen = screenFor(rect: cardNow, fallbackWindow: win) {
-            let pad = Self.shadowPad
-            let tabH = Self.stashTabHeight
-            let minWinY = screen.frame.minY + Self.dockEdgeMargin - pad
-            let maxWinY = max(minWinY, screen.visibleFrame.maxY - tabH - Self.dockEdgeMargin - pad)
-            let clampedY = min(maxWinY, max(minWinY, initialOrigin.y + dy))
-            win.setFrameOrigin(NSPoint(x: initialOrigin.x, y: clampedY))
+        dragLastScreen = current
+        dragLastTime = timestamp
+
+        let pull = stashLayout.pull(from: tab, edge: edge, delta: delta, on: screen.visibleFrame,
+                                    bodySize: presentationState.lockedTargetSize)
+        presentationState.stashPreviewEdge = pull.edge
+        presentationState.stashProgress = pull.progress
+        if firstPull {
+            setStashCanvas(pull.stage, on: win)
+        } else {
+            win.setFrameOrigin(windowRect(forCardRect: pull.stage).origin)
         }
     }
 
     func endStashInteraction(with event: NSEvent) {
-        let wasDrag = stashDidDrag
-        stashInitialOrigin = nil
-        stashInitialScreen = nil
-        stashDidDrag = false
-        isDragging = false
-        if !wasDrag {
+        guard let win = window, let edge = presentationState.stashedEdge,
+              let start = stashInitialScreen, let current = dragLastScreen else { return }
+        let idle = max(0, event.timestamp - dragLastTime)
+        let projected = idle < 0.10 ? dragVelocity.x * CGFloat(exp(-idle * 24)) * 0.15 : 0
+        let inward = (current.x - start.x + projected) * (edge == .left ? 1 : -1)
+        resetDragState()
+        // A click always restores. A short pull returns to the starting side;
+        // carrying the grip across the display parks it on the opposite side.
+        if let side = presentationState.stashPreviewEdge,
+           side != edge || inward < presentationState.lockedTargetSize.width * 0.5 {
+            stash(window: win, cardRect: currentVisualCardRect(on: win), to: side)
+        } else {
             unstash()
         }
     }
 
     func unstash() {
-        guard let win = window, let edge = presentationState.stashedEdge else { return }
-        let pad = Self.shadowPad
-        let tabCardRect = NSRect(
-            x: win.frame.minX + pad,
-            y: win.frame.minY + pad,
-            width: max(Self.stashTabWidth, win.frame.width - pad * 2),
-            height: max(Self.stashTabHeight, win.frame.height - pad * 2)
-        )
-        let screen = screenFor(rect: tabCardRect, fallbackWindow: win)
-        let lockedSize = presentationState.lockedTargetSize
-
-        presentationState.isStashAnimating = true
-        withAnimation(.easeOut(duration: 0.20)) {
-            presentationState.stashedEdge = nil
-            presentationState.isHoveringStashTab = false
-        }
-
-        let targetCardRect: NSRect
-        if let screen {
+        guard let win = window, let edge = presentationState.stashedEdge, !presentationState.isStashAnimating else { return }
+        let tab = win.frame.insetBy(dx: Self.shadowPad, dy: Self.shadowPad)
+        let size = presentationState.lockedTargetSize
+        var targetBody = unstashedCardRect ?? NSRect(origin: tab.origin, size: size)
+        if let screen = screenFor(rect: tab, fallbackWindow: win) {
             let visible = screen.visibleFrame
-            let full = screen.frame
-            let w = lockedSize.width
-            let h = lockedSize.height
-            let bottomDockBand = visible.minY - full.minY
-            let inBottomDockBand = bottomDockBand >= 24 && tabCardRect.minY < visible.minY + 12
-
-            let x: CGFloat
-            let y: CGFloat
-            if inBottomDockBand {
-                x = edge == .left
-                    ? full.minX + Self.dockEdgeMargin
-                    : max(full.minX + Self.dockEdgeMargin, full.maxX - w - Self.dockEdgeMargin)
-                let centeredInDockY = full.minY + (bottomDockBand - h) * 0.5
-                y = min(visible.maxY - h, max(full.minY + 6, centeredInDockY))
-            } else {
-                x = edge == .left
-                    ? visible.minX + Self.pipEdgeMargin
-                    : max(visible.minX + Self.pipEdgeMargin, visible.maxX - w - Self.pipEdgeMargin)
-                let idealY = tabCardRect.midY - h * 0.5
-                let minY = visible.minY + Self.pipEdgeMargin
-                let maxY = max(minY, visible.maxY - h - Self.pipEdgeMargin)
-                y = min(maxY, max(minY, idealY))
-            }
-            targetCardRect = NSRect(x: x, y: y, width: w, height: h)
-        } else {
-            targetCardRect = unstashedCardRect ?? NSRect(origin: tabCardRect.origin, size: lockedSize)
+            let margin = Self.pipEdgeMargin
+            targetBody = NSRect(
+                x: edge == .left ? visible.minX + margin : max(visible.minX + margin, visible.maxX - size.width - margin),
+                y: max(visible.minY + margin, min(visible.maxY - size.height - margin, tab.midY - size.height / 2)),
+                width: size.width, height: size.height
+            )
         }
-
-        unstashedCardRect = nil
-        refreshVisibilityState()
-
-        let targetWinRect = windowRect(forCardRect: targetCardRect)
-        springAnimator.animate(
-            window: win,
-            to: targetWinRect,
-            response: 0.40,
-            dampingRatio: 0.88,
-            onStep: { [weak self] stepWin in
-                guard let self else { return }
-                let stepSize = CGSize(
-                    width: max(Self.stashTabWidth, stepWin.width - pad * 2),
-                    height: max(48, stepWin.height - pad * 2)
-                )
-                var noAnim = Transaction()
-                noAnim.disablesAnimations = true
-                withTransaction(noAnim) {
-                    self.presentationState.canvasSize = stepSize
-                    self.presentationState.verticalAnchor = .bottom
-                    self.presentationState.cardExtraOffsetY = 0
-                }
-            },
-            onComplete: { [weak self] in
-                guard let self, let win = self.window else { return }
-                var noAnim = Transaction()
-                noAnim.disablesAnimations = true
-                withTransaction(noAnim) {
-                    self.presentationState.isStashAnimating = false
-                    self.presentationState.canvasSize = targetCardRect.size
-                    self.presentationState.cardExtraOffsetY = 0
-                }
-                self.updateCompactLyricsDirection(forCardRect: targetCardRect, on: win, animated: true)
-                self.updateSnappedAnchors(forCardRect: targetCardRect, on: win)
-                self.schedulePersistCardFrame(targetCardRect)
+        let restoreRect = targetBody
+        let pulling = presentationState.stashPreviewEdge != nil
+        let start = pulling ? tab : stashLayout.stage(aroundTab: tab, bodySize: size, edge: edge)
+        let target = stashLayout.stage(aroundBody: restoreRect, edge: edge)
+        presentationState.isStashAnimating = true
+        presentationState.stashPreviewEdge = edge
+        if !pulling { presentationState.stashProgress = 1 }
+        if let playerCanvas, win.contentView !== playerCanvas { win.contentView = playerCanvas }
+        setStashCanvas(start, on: win)
+        let cutoff = abs(target.minX - start.minX) * 0.35
+        runStashMotion(on: win, to: target, velocity: .zero, response: 0.34, onStep: { [weak self] frame in
+            if abs(frame.minX + Self.shadowPad - start.minX) >= cutoff {
+                self?.animateStashProgress(to: 0)
             }
-        )
+        }) { [weak self] in
+            guard let self, let win = self.window else { return }
+            self.presentationState.stashedEdge = nil
+            self.presentationState.isHoveringStashTab = false
+            self.presentationState.stashPreviewEdge = nil
+            self.presentationState.stashProgress = 0
+            self.presentationState.isStashAnimating = false
+            self.unstashedCardRect = nil
+            self.setStashCanvas(restoreRect, on: win)
+            self.refreshVisibilityState()
+            self.updateCompactLyricsDirection(forCardRect: restoreRect, on: win, animated: true)
+            self.updateSnappedAnchors(forCardRect: restoreRect, on: win)
+            self.schedulePersistCardFrame(restoreRect)
+            if let droplet = self.droplet {
+                self.updateStashSizePreference(droplet.miniPlayerStashScale)
+                self.updateScalePreference(droplet.miniPlayerScale)
+            }
+            self.handlePlaybackStateChanged()
+        }
     }
 
     private func stash(window win: NSWindow, cardRect: NSRect, velocity: CGPoint = .zero, to edge: PopOutStashEdge) {
         guard let screen = screenFor(rect: cardRect, fallbackWindow: win) else { return }
         let visible = screen.visibleFrame
-        let full = screen.frame
 
         let restoredX = edge == .left
             ? visible.minX + Self.pipEdgeMargin
@@ -1355,57 +1372,106 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         unstashedCardRect = savedCard
         schedulePersistCardFrame(savedCard)
 
-        let tabW = Self.stashTabWidth
-        let tabH = Self.stashTabHeight
-        let minY = full.minY + Self.dockEdgeMargin
-        let maxY = max(minY, visible.maxY - tabH - Self.dockEdgeMargin)
-        let targetTabY = min(maxY, max(minY, cardRect.midY - tabH * 0.5))
-        let targetTabX: CGFloat = edge == .right
-            ? (full.maxX - Self.stashVisibleWidth)
-            : (full.minX - Self.stashOffscreenBleed)
-
-        let stashedCardRect = NSRect(x: targetTabX, y: targetTabY, width: tabW, height: tabH)
-        let stashedWinRect = windowRect(forCardRect: stashedCardRect)
-        let pad = Self.shadowPad
-
-        presentationState.lastStashEdge = edge
+        let layout = stashLayout
+        let tab = layout.parkedTab(on: visible, centeredAt: cardRect.midY, edge: edge)
+        let start = layout.stage(aroundBody: cardRect, edge: edge)
+        let target = layout.stage(aroundTab: tab, bodySize: cardRect.size, edge: edge)
+        idleCollapseWorkItem?.cancel()
+        idleCollapseWorkItem = nil
+        idleOrderOutWorkItem?.cancel()
+        idleOrderOutWorkItem = nil
+        presentationState.stashPreviewEdge = edge
         presentationState.isStashAnimating = true
-        withAnimation(.easeOut(duration: 0.18)) {
-            presentationState.stashedEdge = edge
-            presentationState.isHoveringStashTab = false
-        }
+        presentationState.stashedEdge = edge
+        presentationState.isHoveringStashTab = false
+        setStashCanvas(start, on: win)
         refreshVisibilityState()
-
-        springAnimator.animate(
-            window: win,
-            to: stashedWinRect,
-            initialVelocity: velocity,
-            response: 0.40,
-            dampingRatio: 0.90,
-            onStep: { [weak self] stepWin in
-                guard let self else { return }
-                let stepSize = CGSize(
-                    width: max(Self.stashTabWidth, stepWin.width - pad * 2),
-                    height: max(Self.stashTabHeight, stepWin.height - pad * 2)
-                )
-                var noAnim = Transaction()
-                noAnim.disablesAnimations = true
-                withTransaction(noAnim) {
-                    self.presentationState.canvasSize = stepSize
-                    self.presentationState.verticalAnchor = .bottom
-                    self.presentationState.cardExtraOffsetY = 0
-                }
-            },
-            onComplete: { [weak self] in
-                guard let self else { return }
-                var noAnim = Transaction()
-                noAnim.disablesAnimations = true
-                withTransaction(noAnim) {
-                    self.presentationState.isStashAnimating = false
-                    self.presentationState.canvasSize = stashedCardRect.size
-                }
+        syncOptionTracking()
+        // A fast flick can begin before the drag has revealed much of the pill.
+        // Finish the reveal while both surfaces are still on the display.
+        animateStashProgress(to: 1)
+        let limit = abs(target.minX - start.minX) * 3
+        let glide = CGPoint(x: min(limit, max(-limit, velocity.x)), y: 0)
+        runStashMotion(on: win, to: target, velocity: glide, response: 0.44) { [weak self] in
+            guard let self, let win = self.window else { return }
+            self.presentationState.isStashAnimating = false
+            self.presentationState.stashPreviewEdge = nil
+            self.setStashCanvas(tab, on: win)
+            self.mountDockedPill(edge: edge, on: win)
+            self.refreshVisibilityState()
+            if let droplet = self.droplet {
+                self.updateStashSizePreference(droplet.miniPlayerStashScale)
+                self.updateScalePreference(droplet.miniPlayerScale)
             }
-        )
+        }
+    }
+
+    private func mountDockedPill(edge: PopOutStashEdge, on win: NSWindow) {
+        guard let droplet else { return }
+        // Docked playback has its own fixed layout within this same panel. It never
+        // inherits the old player's animated size, alignment, or visibility.
+        let dock = MiniPlayerDockedView(droplet: droplet, presentation: presentationState, edge: edge,
+                                       controller: self, browseState: browseState, interactionFeedback: interactionFeedback)
+            .padding(Self.shadowPad)
+        let hosting = NSHostingView(rootView: dock)
+        hosting.sizingOptions = []
+        hosting.safeAreaRegions = []
+        hosting.wantsLayer = true
+        hosting.layer?.backgroundColor = NSColor.clear.cgColor
+        hosting.frame = NSRect(origin: .zero, size: win.contentRect(forFrameRect: win.frame).size)
+        win.contentView = hosting
+        hosting.layoutSubtreeIfNeeded()
+        win.displayIfNeeded()
+    }
+
+    private func setStashCanvas(_ rect: NSRect, on win: NSWindow) {
+        // Stage positions are already fitted to the screen with the pill, not the
+        // off-screen player body, as the anchor.
+        (win as? MiniPlayerPanel)?.usesStashCanvas = presentationState.stashedEdge != nil || presentationState.stashPreviewEdge != nil
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            presentationState.canvasSize = rect.size
+            presentationState.cardExtraOffsetY = 0
+        }
+        win.setFrame(windowRect(forCardRect: rect), display: false)
+        if let content = playerCanvas, win.contentView === content, let hosting = content.subviews.first {
+            // The fixed hosting view reads its parent's current bounds. AppKit can
+            // autosize the child before updating those bounds on a large resize,
+            // leaving the pill centered in the old canvas and outside the window.
+            let size = win.contentRect(forFrameRect: win.frame).size
+            content.setFrameSize(size)
+            hosting.frame = content.bounds
+            content.layoutSubtreeIfNeeded()
+        }
+    }
+
+    private func animateStashProgress(to progress: CGFloat) {
+        guard presentationState.stashProgress != progress else { return }
+        withAnimation(.easeOut(duration: progress == 1 ? 0.10 : 0.17)) { presentationState.stashProgress = progress }
+    }
+
+    private func runStashMotion(on win: NSWindow, to rect: NSRect, velocity: CGPoint, response: CGFloat,
+                                onStep: ((NSRect) -> Void)? = nil, onComplete: @escaping () -> Void) {
+        stashMotionFallback?.cancel()
+        let finish = { [weak self] in
+            guard let self, let fallback = self.stashMotionFallback else { return }
+            fallback.cancel()
+            self.stashMotionFallback = nil
+            onComplete()
+        }
+        // The display link can pause as the body moves across a screen edge.
+        let fallback = DispatchWorkItem { [weak self] in
+            self?.springAnimator.stop()
+            finish()
+        }
+        stashMotionFallback = fallback
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.75, execute: fallback)
+        var destination = windowRect(forCardRect: rect)
+        // Keep AppKit's pixel-rounded size at both ends so the spring only moves the origin.
+        destination.size = win.frame.size
+        springAnimator.animate(window: win, to: destination, initialVelocity: velocity,
+                               response: response, dampingRatio: 0.96, onStep: onStep, onComplete: finish)
     }
 
     private func detectStashEdge(
@@ -1416,17 +1482,18 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
     ) -> PopOutStashEdge? {
         guard let screen = screenFor(rect: rect, fallbackWindow: win) else { return nil }
         let full = screen.frame
-        let overhangThreshold = rect.width * (holdFree ? 0.45 : 0.28)
+        let overhangThreshold = rect.width * 0.5
+        let projected = holdFree ? 0 : min(180, max(-180, velocity.x * 0.15))
 
         let leftOverhang = full.minX - rect.minX
         if !hasAdjacentScreen(from: screen, side: .left) {
-            if leftOverhang >= overhangThreshold || (!holdFree && leftOverhang >= 12 && velocity.x <= -380) {
+            if leftOverhang > 0 && leftOverhang - projected >= overhangThreshold {
                 return .left
             }
         }
         let rightOverhang = rect.maxX - full.maxX
         if !hasAdjacentScreen(from: screen, side: .right) {
-            if rightOverhang >= overhangThreshold || (!holdFree && rightOverhang >= 12 && velocity.x >= 380) {
+            if rightOverhang > 0 && rightOverhang + projected >= overhangThreshold {
                 return .right
             }
         }
@@ -1536,6 +1603,8 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
     }
 
     private func resetDragState() {
+        stashInitialTab = nil
+        stashInitialScreen = nil
         dragInitialOrigin = nil
         dragInitialScreen = nil
         dragLastScreen = nil
@@ -1566,7 +1635,7 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
 
     private func syncOptionTracking() {
         let isKey = window?.isKeyWindow == true
-        let shouldTrack = presentationState.isSurfaceVisible && (isWindowHovered || isKey)
+        let shouldTrack = presentationState.isSurfaceVisible && presentationState.stashedEdge == nil && (isWindowHovered || isKey)
         setOptionHeld(shouldTrack && NSEvent.modifierFlags.contains(.option))
 
         // The key panel already gets flagsChanged through sendEvent. Only a hovered,
@@ -1628,6 +1697,10 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         }
         let pad = Self.shadowPad
         let size = presentationState.lockedTargetSize
+        if let edge = presentationState.stashPreviewEdge {
+            let x = edge == .left ? win.frame.minX + pad : win.frame.maxX - pad - size.width
+            return NSRect(x: x, y: win.frame.midY - size.height / 2, width: size.width, height: size.height)
+        }
         let x = win.frame.minX + pad
         let y: CGFloat = {
             switch presentationState.verticalAnchor {
@@ -1647,7 +1720,6 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         let visible = window.isVisible
             && !window.isMiniaturized
             && window.occlusionState.contains(.visible)
-            && presentationState.stashedEdge == nil
             && !presentationState.isCollapsedForIdle
         syncVisibility(visible)
     }
@@ -1871,6 +1943,8 @@ struct MiniPlayerRootView: View {
         let pad = controller != nil ? MiniPlayerWindowController.shadowPad : 0
         let canvas = presentation.canvasSize
         let collapsed = presentation.isCollapsedForIdle
+        let edge = presentation.stashPreviewEdge
+        let alignment: Alignment = edge == .left ? .leading : .trailing
 
         MiniPlayerMorphStage(
             morphLevel: presentation.morphLevel,
@@ -1887,8 +1961,17 @@ struct MiniPlayerRootView: View {
             isMiniPausePressed: $isMiniPausePressed
         )
         .opacity(collapsed ? 0.0 : 1.0)
-        .allowsHitTesting(!collapsed)
-        .frame(width: canvas.width, height: canvas.height, alignment: presentation.verticalAnchor.swiftUIAlignment)
+        .allowsHitTesting(!collapsed && !presentation.isStashAnimating)
+        .frame(width: canvas.width, height: canvas.height,
+               alignment: edge == nil ? presentation.verticalAnchor.swiftUIAlignment : alignment)
+        .overlay(alignment: edge == .left ? .trailing : .leading) {
+            if let edge {
+                MiniPlayerStashPill(song: droplet.controller.song, presentation: presentation, edge: edge)
+                    .opacity(min(1, presentation.stashProgress * 1.8))
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
         .padding(pad)
         .frame(
             width: canvas.width + pad * 2,
@@ -1956,7 +2039,6 @@ private struct MiniPlayerMorphStage: View, Animatable {
     }
 
     var body: some View {
-        let canvas = presentation.canvasSize
         let m = morphLevel
         let collapsed = presentation.isCollapsedForIdle
 
@@ -1971,91 +2053,147 @@ private struct MiniPlayerMorphStage: View, Animatable {
         let scaleX = (1.0 - rubberDeltaY * 0.5) * idleScale
         let scaleY = (1.0 + rubberDeltaY) * idleScale
 
-        ZStack(alignment: presentation.verticalAnchor.swiftUIAlignment) {
-            if isStashed {
-                nativeStashedTabView(width: canvas.width, height: canvas.height)
-                    .transition(.opacity)
-            } else if presentation.isStashAnimating {
-                let revealEdge: Alignment = presentation.lastStashEdge == .left ? .trailing : .leading
-                let revealRadius = lerp(lerp(21 * presentation.scale, 24 * presentation.scale, min(1, max(0, m))), 26 * presentation.scale, min(1, max(0, m - 1)))
-                let revealShape = RoundedRectangle(cornerRadius: revealRadius, style: .continuous)
-                unifiedCardView(morphLevel: m, renderOuterShadow: false)
-                    .frame(width: canvas.width, height: canvas.height, alignment: revealEdge)
-                    .clipShape(revealShape)
-                    .background {
-                        outerOnlyShadow(shape: revealShape, width: canvas.width, height: canvas.height, isSubtle: false)
-                    }
-                    .transition(.opacity)
-            } else {
-                unifiedCardView(morphLevel: m, renderOuterShadow: true)
-                    .offset(y: cardExtraOffsetY)
-                    .scaleEffect(
-                        x: scaleX,
-                        y: scaleY,
-                        anchor: presentation.anchorUnitPoint
-                    )
-                    .transition(.opacity)
-            }
-        }
-        .frame(width: canvas.width, height: canvas.height, alignment: presentation.verticalAnchor.swiftUIAlignment)
+        unifiedCardView(morphLevel: m)
+            .offset(y: cardExtraOffsetY)
+            .scaleEffect(x: scaleX, y: scaleY, anchor: presentation.anchorUnitPoint)
     }
 
-    // MARK: - Native Apple Picture-in-Picture Stashed Edge Tab
+    private var compactTimelineNeedsDarkInk: Bool { colorScheme == .light && song.isAccentVeryLight }
+    private var darkTimelineInk: Color { MiniPlayerStashPill.darkTimelineInk }
+    private var compactTimelineInk: Color { compactTimelineNeedsDarkInk ? darkTimelineInk : song.artworkAccentColor }
+}
 
-    @ViewBuilder
-    private func nativeStashedTabView(width: CGFloat, height: CGFloat) -> some View {
-        let edge = presentation.stashedEdge ?? presentation.lastStashEdge
-        let bleed = MiniPlayerWindowController.stashOffscreenBleed
-        let hovered = presentation.isHoveringStashTab
-        let symbol = edge == .right ? "chevron.compact.left" : "chevron.compact.right"
-        let nudgeX: CGFloat = hovered ? (edge == .right ? -2.5 : 2.5) : 0
-        let tabRadius: CGFloat = 20
-        let tabShape = RoundedRectangle(cornerRadius: tabRadius, style: .continuous)
+/// Keep the catcher mounted through the entire press. Only the picture behind
+/// it switches between the small resting pill and the shared player/pill stage.
+private struct MiniPlayerDockedView: View {
+    let droplet: BetterLyricsDroplet
+    let presentation: MiniPlayerPresentationState
+    let edge: PopOutStashEdge
+    let controller: MiniPlayerWindowController
+    let browseState: LyricsBrowseState
+    let interactionFeedback: LyricsInteractionFeedback
 
+    var body: some View {
+        let layout = MiniPlayerStashLayout(scale: presentation.stashTabScale)
+        let side = presentation.stashPreviewEdge ?? edge
         ZStack {
-            DroppyPanelSurface(cornerRadius: tabRadius)
-
-            tabShape
-                .fill((colorScheme == .dark ? Color.black : Color.white).opacity(0.22))
-                .allowsHitTesting(false)
-
-            tabShape
-                .strokeBorder(
-                    (colorScheme == .dark ? Color.white : Color.black).opacity(hovered ? 0.20 : 0.12),
-                    lineWidth: 1
-                )
-                .allowsHitTesting(false)
-
-            Image(systemName: symbol)
-                .font(.system(size: 26, weight: .semibold))
-                .foregroundStyle(
-                    (colorScheme == .dark ? Color.white : Color.black).opacity(hovered ? 0.98 : 0.80)
-                )
-                .offset(x: nudgeX)
-                .padding(.leading, edge == .left ? bleed : 0)
-                .padding(.trailing, edge == .right ? bleed : 0)
-                .animation(.spring(response: 0.24, dampingFraction: 0.82), value: hovered)
-                .allowsHitTesting(false)
-
-            if let controller {
-                MiniPlayerStashCatcher(controller: controller) { isHovering in
-                    presentation.isHoveringStashTab = isHovering
-                }
-                .frame(width: width, height: height)
+            if presentation.stashPreviewEdge != nil {
+                MiniPlayerRootView(droplet: droplet, presentation: presentation, browseState: browseState,
+                                   interactionFeedback: interactionFeedback, controller: nil)
+            } else {
+                MiniPlayerStashPill(song: droplet.controller.song, presentation: presentation, edge: edge)
             }
         }
-        .frame(width: width, height: height)
-        .clipShape(tabShape)
-        .background {
-            outerOnlyShadow(shape: tabShape, width: width, height: height, isSubtle: true)
+        .overlay(alignment: side == .left ? .trailing : .leading) {
+            MiniPlayerStashCatcher(controller: controller, edge: side, compactWidth: layout.compactWidth) {
+                presentation.isHoveringStashTab = $0
+            }
+            .frame(width: layout.width, height: layout.height)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Show Better Lyrics Mini Player")
         .accessibilityAddTraits(.isButton)
+        .accessibilityAction { controller.unstash() }
+    }
+}
+
+/// WindowServer can pass clicks through glass pixels before AppKit hit testing
+/// runs. Keep a nearly transparent backing inside the caller's rounded clip,
+/// leaving the shadow padding and unused part of the pill slot click-through.
+private struct MiniPlayerPanelSurface: View {
+    let cornerRadius: CGFloat
+
+    var body: some View {
+        DroppyPanelSurface(cornerRadius: cornerRadius)
+            .overlay { Color.black.opacity(0.01) }
+    }
+}
+
+private struct MiniPlayerStashPill: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let song: LyricsPlaybackModel
+    let presentation: MiniPlayerPresentationState
+    let edge: PopOutStashEdge
+
+    static let darkTimelineInk = Color(red: 0.28, green: 0.28, blue: 0.31).opacity(0.87)
+    private var compactTimelineInk: Color {
+        colorScheme == .light && song.isAccentVeryLight ? Self.darkTimelineInk : song.artworkAccentColor
     }
 
+    var body: some View {
+        let layout = MiniPlayerStashLayout(scale: presentation.stashTabScale)
+        let showsArrow = presentation.isHoveringStashTab
+        let visibleWidth = showsArrow ? layout.width : layout.compactWidth
+        let foreground: Color = colorScheme == .dark ? .white : .black
+        let mirrored = edge == .right
+        let alignment: Alignment = mirrored ? .trailing : .leading
+        let scale = layout.scale
+        let screenRadius = 9 * scale
+        let innerRadius = 18 * scale
+        let shape = UnevenRoundedRectangle(
+            topLeadingRadius: mirrored ? innerRadius : screenRadius,
+            bottomLeadingRadius: mirrored ? innerRadius : screenRadius,
+            bottomTrailingRadius: mirrored ? screenRadius : innerRadius,
+            topTrailingRadius: mirrored ? screenRadius : innerRadius,
+            style: .continuous
+        )
+        let coverColumn = VStack(spacing: 8 * scale) {
+            Group {
+                if let cover = song.artworkImage {
+                    Image(nsImage: cover).resizable().aspectRatio(contentMode: .fill)
+                } else {
+                    Image(systemName: "music.note").font(.system(size: 9 * scale, weight: .semibold))
+                        .foregroundStyle(foreground.opacity(0.6))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(foreground.opacity(0.10))
+                }
+            }
+            .frame(width: 19 * scale, height: 19 * scale)
+            .clipShape(RoundedRectangle(cornerRadius: 4.5 * scale, style: .continuous))
+
+            stashWaveform(scale: scale)
+        }
+        .frame(width: layout.compactWidth, height: layout.height)
+        let arrow = Image(systemName: mirrored ? "chevron.compact.left" : "chevron.compact.right")
+            .resizable()
+            .fontWeight(.bold)
+            .foregroundStyle(foreground.opacity(0.95))
+            .frame(width: 12 * scale, height: layout.height / 2)
+            .scaleEffect(showsArrow || LyricsMotion.isReduced ? 1 : 0.45)
+            .opacity(showsArrow ? 1 : 0)
+            .frame(width: layout.width - layout.compactWidth, height: layout.height)
+
+        let content = coverColumn
+            .frame(width: visibleWidth, height: layout.height, alignment: alignment)
+            .overlay(alignment: mirrored ? .leading : .trailing) { arrow }
+
+        return content
+            .background { MiniPlayerPanelSurface(cornerRadius: screenRadius) }
+            .clipShape(shape)
+            .frame(width: layout.width, height: layout.height, alignment: alignment)
+            .animation(LyricsMotion.isReduced ? .easeOut(duration: 0.12) : .smooth(duration: 0.22), value: showsArrow)
+    }
+
+    private func stashWaveform(scale: CGFloat) -> some View {
+        Group {
+            if song.lowPowerOptions.contains(.presetWaveform) {
+                PresetMiniPlayerWaveform(isPlaying: song.isPlaying, ink: compactTimelineInk, scale: 1.12 * scale)
+            } else {
+                LiveWaveformView(isPlaying: song.isPlaying, isActive: presentation.isSurfaceVisible && !presentation.isStashAnimating,
+                                 ink: compactTimelineInk, barWidth: 1.45 * scale, barSpacing: 1.25 * scale, maxHeight: 18 * scale)
+                    .frame(width: 16 * scale, height: 18 * scale)
+            }
+        }
+        .rotationEffect(.degrees(90))
+        .frame(width: 18 * scale, height: 17 * scale)
+        .accessibilityHidden(true)
+    }
+
+}
+
+private extension MiniPlayerMorphStage {
     @ViewBuilder
-    private func outerOnlyShadow(shape: RoundedRectangle, width: CGFloat, height: CGFloat, isSubtle: Bool) -> some View {
+    func outerOnlyShadow(shape: RoundedRectangle, width: CGFloat, height: CGFloat, isSubtle: Bool) -> some View {
         ZStack {
             shape
                 .fill(Color.black.opacity(0.36))
@@ -2081,7 +2219,7 @@ private struct MiniPlayerMorphStage: View, Animatable {
     // MARK: - Unified Continuous Morphing Card
 
     @ViewBuilder
-    private func unifiedCardView(morphLevel m: CGFloat, renderOuterShadow: Bool) -> some View {
+    private func unifiedCardView(morphLevel m: CGFloat) -> some View {
         let sc = presentation.scale
         let t01 = min(1.0, max(0.0, m))           // 0 = Mini, 1 = Compact
         let t12 = min(1.0, max(0.0, m - 1.0))     // 0 = Compact, 1 = Expanded
@@ -2172,11 +2310,9 @@ private struct MiniPlayerMorphStage: View, Animatable {
         let hasLightTimeline = showsArtworkBackdrop && contrast.timeline
         let hasLightHeroHeader = contrast.header
         let hasLightHeroWaveform = contrast.waveform
-        let compactNeedsGrey = !compactOnDark && song.isAccentVeryLight
-        let useGreyProgressOnWhite = isMostlyExpanded ? hasLightTimeline : compactNeedsGrey
-        let greyFill = Color(red: 0.28, green: 0.28, blue: 0.31).opacity(0.87)
-        let compactFill = compactNeedsGrey ? greyFill : song.artworkAccentColor
-        let expandedFill = hasLightTimeline ? greyFill : Color.white.opacity(0.96)
+        let useGreyProgressOnWhite = isMostlyExpanded ? hasLightTimeline : compactTimelineNeedsDarkInk
+        let compactFill = compactTimelineInk
+        let expandedFill = hasLightTimeline ? darkTimelineInk : Color.white.opacity(0.96)
 
         let compactTitleInk: Color = (compactOnDark ? Color.white : Color.black).opacity(song.hasTrack ? 0.96 : 0.62)
         let compactArtistInk: Color = (compactOnDark ? Color.white : Color.black).opacity(0.54)
@@ -2196,7 +2332,7 @@ private struct MiniPlayerMorphStage: View, Animatable {
             // + Vertically Mirrored Blurred Artwork Reflection for Expanded Artwork (`s == 0`)
             // + Live Waveform-Color Ambient Backdrop for Expanded Lyrics & Up Next (`s == 1`)
             ZStack(alignment: .topLeading) {
-                DroppyPanelSurface(cornerRadius: presentation.sizeTier.cornerRadius(scale: sc))
+                MiniPlayerPanelSurface(cornerRadius: presentation.sizeTier.cornerRadius(scale: sc))
 
                 // Expanded Artwork Non-Lyrics Backdrop: single seamless upright+mirrored blurred canvas
                 // (upper square matches Hero 1:1; lower band reflects the cover vertically with zero seam).
@@ -2510,11 +2646,11 @@ private struct MiniPlayerMorphStage: View, Animatable {
             }
         }
         .frame(width: cardW, height: cardH, alignment: .topLeading)
+        // Keep the card's edges sharp and the adjacent glass free of blur spill.
+        .blur(radius: LyricsMotion.isReduced ? 0 : 14 * presentation.stashProgress * sc)
         .clipShape(cardShape)
         .background {
-            if renderOuterShadow {
-                outerOnlyShadow(shape: cardShape, width: cardW, height: cardH, isSubtle: false)
-            }
+            outerOnlyShadow(shape: cardShape, width: cardW, height: cardH, isSubtle: false)
         }
         .dropletContextMenu("Mini Player") { contextMenuItems }
         .onHover { hovering in
@@ -2953,17 +3089,20 @@ private final class MiniPlayerDragNSView: NSView {
 
 private struct MiniPlayerStashCatcher: NSViewRepresentable {
     let controller: MiniPlayerWindowController
+    let edge: PopOutStashEdge
+    let compactWidth: CGFloat
     let onHoverChanged: (Bool) -> Void
 
     func makeNSView(context: Context) -> MiniPlayerStashNSView {
         let view = MiniPlayerStashNSView(frame: .zero)
-        view.controller = controller
-        view.onHoverChanged = onHoverChanged
+        updateNSView(view, context: context)
         return view
     }
 
     func updateNSView(_ nsView: MiniPlayerStashNSView, context: Context) {
         nsView.controller = controller
+        nsView.edge = edge
+        nsView.compactWidth = compactWidth
         nsView.onHoverChanged = onHoverChanged
     }
 }
@@ -2972,17 +3111,30 @@ private final class MiniPlayerStashNSView: NSView {
     weak var controller: MiniPlayerWindowController?
     var onHoverChanged: ((Bool) -> Void)?
     private var tracking: NSTrackingArea?
-    private var isShowingPointingCursor = false
+    var edge: PopOutStashEdge = .left
+    var compactWidth: CGFloat = 0
+    private var isHovering = false
+    private var isPressed = false
 
     override var mouseDownCanMoveWindow: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    private var interactiveBounds: CGRect {
+        guard !isHovering else { return bounds }
+        let x = edge == .left ? bounds.minX : bounds.maxX - compactWidth
+        return CGRect(x: x, y: bounds.minY, width: compactWidth, height: bounds.height)
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        interactiveBounds.contains(convert(point, from: superview)) ? super.hitTest(point) : nil
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let tracking { removeTrackingArea(tracking) }
         let area = NSTrackingArea(
             rect: .zero,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect, .enabledDuringMouseDrag],
             owner: self,
             userInfo: nil
         )
@@ -2990,35 +3142,42 @@ private final class MiniPlayerStashNSView: NSView {
         tracking = area
     }
 
-    override func mouseEntered(with event: NSEvent) {
-        onHoverChanged?(true)
-        if !isShowingPointingCursor {
-            NSCursor.pointingHand.set()
-            isShowingPointingCursor = true
-        }
+    private func setHovered(_ hovered: Bool) {
+        guard hovered != isHovering else { return }
+        isHovering = hovered
+        onHoverChanged?(hovered)
+        (hovered ? NSCursor.pointingHand : NSCursor.arrow).set()
+    }
+
+    override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
+
+    override func mouseMoved(with event: NSEvent) {
+        guard !isPressed else { return }
+        setHovered(interactiveBounds.contains(convert(event.locationInWindow, from: nil)))
     }
 
     override func mouseExited(with event: NSEvent) {
-        onHoverChanged?(false)
-        if isShowingPointingCursor {
-            NSCursor.arrow.set()
-            isShowingPointingCursor = false
-        }
+        if !isPressed { setHovered(false) }
     }
 
     override func mouseDown(with event: NSEvent) {
+        isPressed = true
         controller?.beginStashInteraction(with: event)
     }
 
     override func mouseDragged(with event: NSEvent) {
-        controller?.updateStashInteraction(with: event)
+        if isPressed { controller?.updateStashInteraction(at: NSEvent.mouseLocation, timestamp: event.timestamp) }
     }
 
     override func mouseUp(with event: NSEvent) {
-        if isShowingPointingCursor {
-            NSCursor.arrow.set()
-            isShowingPointingCursor = false
-        }
+        guard isPressed else { return }
+        isPressed = false
+        mouseMoved(with: event)
         controller?.endStashInteraction(with: event)
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil && isHovering { NSCursor.arrow.set() }
     }
 }

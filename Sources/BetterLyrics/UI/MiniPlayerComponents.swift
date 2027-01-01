@@ -1287,7 +1287,7 @@ struct MiniPlayerActivityIndicatorView: View {
     }
 }
 
-private struct PresetMiniPlayerWaveform: View {
+struct PresetMiniPlayerWaveform: View {
     private static let heights: [CGFloat] = [5, 9.5, 14.5, 11, 7.5, 4.5]
     let isPlaying: Bool
     let ink: Color

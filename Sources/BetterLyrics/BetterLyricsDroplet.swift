@@ -60,6 +60,7 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
 
     private static let miniPlayerFloatPrefKey = "miniPlayerAlwaysOnTop"
     private static let miniPlayerScalePrefKey = "miniPlayerScale"
+    private static let miniPlayerStashSizePrefKey = "miniPlayer.stashSize"
     private static let miniPlayerBgSaturationPrefKey = "miniPlayer.bgSaturation"
     private static let miniPlayerBgDarknessPrefKey = "miniPlayer.bgDarkness"
     private static let miniPlayerRimIntensityPrefKey = "miniPlayer.rimIntensity"
@@ -188,6 +189,11 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
             }
             if key == Self.miniPlayerFloatPrefKey {
                 self.miniPlayerController?.updateFloatingPreference(self.miniPlayerAlwaysOnTop)
+                self.objectWillChange.send()
+                return
+            }
+            if key == Self.miniPlayerStashSizePrefKey {
+                self.miniPlayerController?.updateStashSizePreference(self.miniPlayerStashScale)
                 self.objectWillChange.send()
                 return
             }
@@ -656,6 +662,18 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
     }
 
     /// Overall Mini Player scale multiplier (`0.75 ... 1.35`, default `1.05`).
+    var miniPlayerStashScale: CGFloat {
+        let size = host?.preferences.value(forKey: Self.miniPlayerStashSizePrefKey, default: 1.0) ?? 1.0
+        return min(1.4, max(0.7, size))
+    }
+
+    var miniPlayerStashSizePercentBinding: Binding<Double> {
+        Binding(
+            get: { (self.miniPlayerStashScale * 100).rounded() },
+            set: { self.host?.preferences.setValue(min(1.4, max(0.7, $0 / 100)), forKey: Self.miniPlayerStashSizePrefKey) }
+        )
+    }
+
     var miniPlayerScale: CGFloat {
         let raw = host?.preferences.value(forKey: Self.miniPlayerScalePrefKey, default: 1.05) ?? 1.05
         return CGFloat(min(1.35, max(0.75, raw)))

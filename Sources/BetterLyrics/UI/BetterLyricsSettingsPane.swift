@@ -171,6 +171,7 @@ struct BetterLyricsSettingsPane: View {
             )
             if mini {
                 slider("Player size", droplet.miniPlayerScalePercentBinding, 75...135, step: 5)
+                slider("Stash pill size", droplet.miniPlayerStashSizePercentBinding, 70...140, step: 5)
             }
             slider("Lyric font size", mini ? droplet.miniPlayerLyricFontSizeSliderBinding : droplet.popOutLyricFontSizeSliderBinding, 12...32, unit: " pt")
             DropletControlRow(title: "Keyboard shortcut") {
