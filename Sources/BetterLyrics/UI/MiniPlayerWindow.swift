@@ -93,6 +93,7 @@ final class MiniPlayerPresentationState {
     var isHoveringStashTab = false
     var isStashAnimating = false
     var isOptionHeld = false
+    var isSurfaceVisible = false
     /// `true` while enabled but automatically collapsed/hidden because nothing is currently playing.
     var isCollapsedForIdle = false
 
@@ -199,11 +200,6 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
                 rect.origin.y += (full.minY - cardMinY)
             }
             return rect
-        }
-
-        override func flagsChanged(with event: NSEvent) {
-            onOptionModifierChanged?(event.modifierFlags.contains(.option))
-            super.flagsChanged(with: event)
         }
 
         override func sendEvent(_ event: NSEvent) {
@@ -415,7 +411,7 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         if shouldBeVisibleForPlayback {
             presentationState.isCollapsedForIdle = false
             presentWindow(win, alwaysOnTop: droplet.miniPlayerAlwaysOnTop, makeKey: makeKey)
-            syncVisibility(true)
+            refreshVisibilityState()
         } else {
             // Stay collapsed off-screen until a song actually starts playing.
             presentationState.isCollapsedForIdle = true
@@ -690,9 +686,6 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
                 presentationState.expandedSubmode = entering ? .upNext : .artwork
                 presentationState.expandedOverlayProgress = entering ? 1.0 : 0.0
             }
-            if entering {
-                droplet?.controller.refreshQueue()
-            }
             persistMode()
         case .mini, .compact:
             let cardNow = currentVisualCardRect(on: win)
@@ -705,7 +698,6 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
                 anchor: anchor,
                 animation: MiniPlayerMotion.morph
             )
-            droplet?.controller.refreshQueue()
         }
     }
 
@@ -1559,27 +1551,39 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         if hovered {
             idleCollapseWorkItem?.cancel()
             idleCollapseWorkItem = nil
-            setOptionHeld(NSEvent.modifierFlags.contains(.option))
-            guard hoverOptionTimer == nil else { return }
-            let timer = Timer.scheduledTimer(withTimeInterval: 0.03, repeats: true) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.setOptionHeld(NSEvent.modifierFlags.contains(.option))
-                }
-            }
-            timer.tolerance = 0.015
-            RunLoop.main.add(timer, forMode: .common)
-            hoverOptionTimer = timer
-        } else {
+        } else if isUserEnabled, window?.isVisible == true, !presentationState.isCollapsedForIdle, !shouldBeVisibleForPlayback {
+            scheduleIdleCollapse(after: 1.5)
+        }
+        syncOptionTracking()
+    }
+
+    private func syncOptionTracking() {
+        let isKey = window?.isKeyWindow == true
+        let shouldTrack = presentationState.isSurfaceVisible && (isWindowHovered || isKey)
+        setOptionHeld(shouldTrack && NSEvent.modifierFlags.contains(.option))
+
+        // The key panel already gets flagsChanged through sendEvent. Only a hovered,
+        // non-key panel needs a fallback when Option changes without moving the mouse.
+        guard shouldTrack, !isKey else {
             hoverOptionTimer?.invalidate()
             hoverOptionTimer = nil
-            setOptionHeld(false)
-            if isUserEnabled, window?.isVisible == true, !presentationState.isCollapsedForIdle, !shouldBeVisibleForPlayback {
-                scheduleIdleCollapse(after: 1.5)
+            return
+        }
+        guard hoverOptionTimer == nil else { return }
+        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.setOptionHeld(NSEvent.modifierFlags.contains(.option))
             }
         }
+        timer.tolerance = 0.015
+        RunLoop.main.add(timer, forMode: .common)
+        hoverOptionTimer = timer
     }
 
     // MARK: - NSWindowDelegate
+
+    func windowDidBecomeKey(_ notification: Notification) { syncOptionTracking() }
+    func windowDidResignKey(_ notification: Notification) { syncOptionTracking() }
 
     func windowShouldZoom(_ window: NSWindow, toFrame newFrame: NSRect) -> Bool { false }
 
@@ -1594,7 +1598,7 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
     }
 
     func windowDidDeminiaturize(_ notification: Notification) {
-        syncVisibility(true)
+        refreshVisibilityState()
     }
 
     func windowDidChangeOcclusionState(_ notification: Notification) {
@@ -1671,13 +1675,14 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
     }
 
     private func syncVisibility(_ visible: Bool) {
+        if presentationState.isSurfaceVisible != visible {
+            presentationState.isSurfaceVisible = visible
+            syncOptionTracking()
+        }
         guard visible != isRegisteredVisible, let droplet else { return }
         isRegisteredVisible = visible
         if visible {
             droplet.controller.registerVisibleSurface(surfaceToken, isShelfWidget: false, needsArtwork: true)
-            if presentationState.sizeTier == .expanded && presentationState.expandedSubmode == .upNext {
-                droplet.controller.refreshQueue()
-            }
         } else {
             droplet.controller.unregisterVisibleSurface(surfaceToken, isShelfWidget: false)
         }
@@ -1845,33 +1850,15 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
 // MARK: - Continuous 1:1 Morphing Unified Scene (Apple HIG Concentricity + Exact Alignment)
 
 struct MiniPlayerRootView: View {
-    @ObservedObject var droplet: BetterLyricsDroplet
+    let droplet: BetterLyricsDroplet
     let presentation: MiniPlayerPresentationState
     let browseState: LyricsBrowseState
     let interactionFeedback: LyricsInteractionFeedback
     let controller: MiniPlayerWindowController?
 
-    @Environment(\.colorScheme) private var colorScheme
     @State private var isCardHovered = false
     @State private var isMiniWaveformHovered = false
     @State private var isMiniPausePressed = false
-
-    private var song: LyricsPlaybackModel { droplet.controller.song }
-    private var isStashed: Bool { presentation.stashedEdge != nil }
-    private var isLiveActive: Bool {
-        (controller == nil || (droplet.isMiniPlayerOpen && !presentation.isCollapsedForIdle)) && !isStashed
-    }
-    private var hasAvailableLyrics: Bool {
-        guard song.hasTrack else { return false }
-        if case .loaded(let lines, _, _) = song.lyrics, !lines.isEmpty {
-            return true
-        }
-        return false
-    }
-
-    private func lerp(_ a: CGFloat, _ b: CGFloat, _ t: CGFloat) -> CGFloat {
-        a + (b - a) * t
-    }
 
     var body: some View {
         let pad = controller != nil ? MiniPlayerWindowController.shadowPad : 0
@@ -1947,7 +1934,7 @@ private struct MiniPlayerMorphStage: View, Animatable {
     private var song: LyricsPlaybackModel { droplet.controller.song }
     private var isStashed: Bool { presentation.stashedEdge != nil }
     private var isLiveActive: Bool {
-        (controller == nil || (droplet.isMiniPlayerOpen && !presentation.isCollapsedForIdle)) && !isStashed
+        (controller == nil || (presentation.isSurfaceVisible && !presentation.isCollapsedForIdle)) && !isStashed
     }
     private var hasAvailableLyrics: Bool {
         guard song.hasTrack else { return false }
@@ -2173,8 +2160,11 @@ private struct MiniPlayerMorphStage: View, Animatable {
         let bgSat = droplet.miniPlayerBgSaturation
         let bgDark = droplet.miniPlayerBgDarkness
         let isExpandedLightBackdrop: Bool = isMostlyExpanded && s < 0.45 && song.isLightProgressBackdrop
-        let useGreyProgressOnWhite: Bool = isExpandedLightBackdrop
-            || (!isMostlyExpanded && !compactOnDark && song.isAccentVeryLight)
+        let compactNeedsGrey = !compactOnDark && song.isAccentVeryLight
+        let useGreyProgressOnWhite = isMostlyExpanded ? isExpandedLightBackdrop : compactNeedsGrey
+        let greyFill = Color(red: 0.36, green: 0.36, blue: 0.39).opacity(0.68)
+        let compactFill = compactNeedsGrey ? greyFill : song.artworkAccentColor
+        let expandedFill = isExpandedLightBackdrop ? greyFill : Color.white.opacity(0.96)
 
         let compactTitleInk: Color = (compactOnDark ? Color.white : Color.black).opacity(song.hasTrack ? 0.96 : 0.62)
         let compactArtistInk: Color = (compactOnDark ? Color.white : Color.black).opacity(0.54)
@@ -2200,7 +2190,6 @@ private struct MiniPlayerMorphStage: View, Animatable {
                     ZStack(alignment: .topLeading) {
                         ProgressiveFadeArtworkView(
                             image: song.artworkBlurredImage ?? song.artworkImage,
-                            revision: song.artworkRevision,
                             isPlaying: song.isPlaying,
                             isActive: isLiveActive,
                             cornerRadius: 0,
@@ -2245,7 +2234,6 @@ private struct MiniPlayerMorphStage: View, Animatable {
             ProgressiveFadeArtworkView(
                 image: song.artworkImage,
                 videoURL: song.artworkVideoURL,
-                revision: song.artworkRevision,
                 isPlaying: song.isPlaying,
                 isActive: isLiveActive,
                 cornerRadius: artR,
@@ -2316,17 +2304,12 @@ private struct MiniPlayerMorphStage: View, Animatable {
                     .id("meta-compact")
 
                     let showMiniPause = isMostlyMini && (isCardHovered || isMiniWaveformHovered) && song.hasTrack && !isStashed
-                    let compactUseGreyWave = !compactOnDark && song.isAccentVeryLight
-                    let compactWaveGrey = Color(red: 0.36, green: 0.36, blue: 0.39).opacity(0.68)
-                    let compactLead = compactUseGreyWave ? compactWaveGrey : song.artworkSecondaryColor
-                    let compactTrail = compactUseGreyWave ? compactWaveGrey : song.artworkAccentColor
                     ZStack {
                         MiniPlayerActivityIndicatorView(
                             isAutoMixing: song.isAutoMixing,
                             isPlaying: song.isPlaying,
                             isActive: isLiveActive,
-                            leadingColor: compactLead,
-                            trailingColor: compactTrail,
+                            ink: compactFill,
                             width: waveW,
                             height: waveH,
                             scale: sc,
@@ -2377,9 +2360,6 @@ private struct MiniPlayerMorphStage: View, Animatable {
                 if expHeroReveal > 0.005 {
                     let heroMetaX: CGFloat = 16 * sc
                     let heroMetaW = max(72 * sc, cardW - heroMetaX - 44 * sc)
-                    let heroWaveColor: Color = isExpandedLightBackdrop
-                        ? Color(red: 0.28, green: 0.28, blue: 0.31).opacity(0.72)
-                        : Color.white.opacity(0.76)
                     headerMetaView(
                         titleSize: 13.5 * sc,
                         artistSize: 12.0 * sc,
@@ -2402,8 +2382,7 @@ private struct MiniPlayerMorphStage: View, Animatable {
                         isAutoMixing: song.isAutoMixing,
                         isPlaying: song.isPlaying,
                         isActive: isLiveActive,
-                        leadingColor: heroWaveColor,
-                        trailingColor: heroWaveColor,
+                        ink: expHeroArtistInk,
                         width: waveW,
                         height: waveH,
                         scale: sc,
@@ -2442,8 +2421,7 @@ private struct MiniPlayerMorphStage: View, Animatable {
                         isAutoMixing: song.isAutoMixing,
                         isPlaying: song.isPlaying,
                         isActive: isLiveActive,
-                        leadingColor: Color.white.opacity(0.76),
-                        trailingColor: Color.white.opacity(0.76),
+                        ink: expSubArtistInk,
                         width: waveW,
                         height: waveH,
                         scale: sc,
@@ -2461,7 +2439,7 @@ private struct MiniPlayerMorphStage: View, Animatable {
                 MiniPlayerProgressBar(
                     song: song,
                     isActive: isLiveActive && controlsAlpha > 0.2,
-                    solidFillColor: isMostlyExpanded ? nil : song.artworkAccentColor,
+                    fillColor: isMostlyExpanded ? expandedFill : compactFill,
                     usePlusLighter: isMostlyExpanded,
                     usesDarkSurface: usesDarkSurface,
                     useGreyOnLightBackdrop: useGreyProgressOnWhite,
@@ -2727,8 +2705,19 @@ private struct MiniPlayerMorphStage: View, Animatable {
 
     // MARK: - Up Next ("Playing Next") View
 
+    private struct QueueRefreshKey: Equatable {
+        let isVisible: Bool
+        let source: MediaSourceApp?
+        let trackID: String?
+        let title: String
+        let artist: String
+        let album: String
+    }
+
     @ViewBuilder
     private func upNextQueueView(scale sc: CGFloat) -> some View {
+        let refreshKey = QueueRefreshKey(isVisible: isLiveActive, source: song.sourceApp, trackID: song.videoID,
+                                         title: song.title, artist: song.artist, album: song.album)
         VStack(alignment: .leading, spacing: 7 * sc) {
             Text("Playing Next")
                 .font(.system(size: 11 * sc, weight: .semibold))
@@ -2781,7 +2770,11 @@ private struct MiniPlayerMorphStage: View, Animatable {
                             UpNextTrackRow(
                                 item: item,
                                 scale: sc,
+                                sourceName: song.sourceApp?.displayName ?? "player",
+                                loadThumbnail: { await droplet.controller.loadQueueThumbnail(item) },
                                 onPlay: { droplet.controller.playQueueItem(item) },
+                                onOpenPlayer: { droplet.controller.openActivePlayerApp() },
+                                onRefresh: { droplet.controller.refreshQueue() },
                                 onRemove: { droplet.controller.removeFromQueue(item) }
                             )
                         }
@@ -2802,6 +2795,9 @@ private struct MiniPlayerMorphStage: View, Animatable {
                 )
             }
         }
+        .task(id: refreshKey) {
+            if refreshKey.isVisible { droplet.controller.refreshQueue() }
+        }
     }
 }
 
@@ -2810,43 +2806,53 @@ private struct MiniPlayerMorphStage: View, Animatable {
 private struct UpNextTrackRow: View {
     let item: QueueTrackItem
     let scale: CGFloat
+    let sourceName: String
+    let loadThumbnail: @MainActor () async -> NSImage?
     let onPlay: () -> Void
+    let onOpenPlayer: () -> Void
+    let onRefresh: () -> Void
     let onRemove: () -> Void
 
     @State private var isHovered = false
 
     var body: some View {
-        HStack(spacing: 10 * scale) {
-            QueueThumbnailView(url: item.artworkURL, scale: scale)
-                .allowsHitTesting(false)
-
-            VStack(alignment: .leading, spacing: 1.5 * scale) {
-                Text(item.title)
-                    .font(.system(size: 13 * scale, weight: .semibold))
-                    .foregroundStyle(Color.white.opacity(0.96))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-
-                if !item.artist.isEmpty {
-                    Text(item.artist)
-                        .font(.system(size: 11.5 * scale, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.62))
-                        .blendMode(.plusLighter)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+        HStack(spacing: 4 * scale) {
+            Button(action: onPlay) {
+                HStack(spacing: 10 * scale) {
+                    QueueThumbnailView(item: item, scale: scale, load: loadThumbnail)
+                    VStack(alignment: .leading, spacing: 1.5 * scale) {
+                        Text(item.title)
+                            .font(.system(size: 13 * scale, weight: .semibold))
+                            .foregroundStyle(Color.white.opacity(0.96))
+                            .lineLimit(1)
+                        if !item.artist.isEmpty {
+                            Text(item.artist)
+                                .font(.system(size: 11.5 * scale, weight: .medium))
+                                .foregroundStyle(Color.white.opacity(0.62))
+                                .blendMode(.plusLighter)
+                                .lineLimit(1)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .contentShape(Rectangle())
             }
-            .allowsHitTesting(false)
-
-            Spacer(minLength: 4)
+            .buttonStyle(.plain)
+            .accessibilityHint("Play this track")
 
             HStack(spacing: 6 * scale) {
-                Image(systemName: isHovered ? "play.fill" : "text.line.first.and.arrowtriangle.forward")
-                    .font(.system(size: 12 * scale, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(isHovered ? 0.90 : 0.56))
-                    .blendMode(.plusLighter)
-                    .frame(width: 18 * scale, height: 18 * scale)
-                    .allowsHitTesting(false)
+                DroppyKitLiquidMenuButton(title: item.title, items: [
+                    DropletLiquidMenuItem(title: "Play now", systemImage: "play.fill", action: onPlay),
+                    DropletLiquidMenuItem(title: "Reorder in \(sourceName)", systemImage: "arrow.up.arrow.down", action: onOpenPlayer),
+                    DropletLiquidMenuItem(title: "Refresh queue", systemImage: "arrow.clockwise", action: onRefresh),
+                ]) {
+                    Image(systemName: "line.3.horizontal")
+                        .font(.system(size: 12 * scale, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(isHovered ? 0.90 : 0.64))
+                        .frame(width: 24 * scale, height: 24 * scale)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("Queue actions for \(item.title)")
 
                 if item.canRemove {
                     ZStack {
@@ -2877,7 +2883,6 @@ private struct UpNextTrackRow: View {
         )
         .contentShape(Rectangle())
         .onHover { isHovered = $0 }
-        .onTapGesture { onPlay() }
         .animation(.easeOut(duration: 0.12), value: isHovered)
     }
 }

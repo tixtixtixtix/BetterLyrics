@@ -49,13 +49,6 @@ public enum MediaSourceApp: String, CaseIterable, Codable, Sendable, Identifiabl
         "source.\(rawValue).enabled"
     }
 
-    public var supportsSeek: Bool {
-        switch self {
-        case .music, .spotify: return true
-        case .kaset, .kasetPlus: return false
-        }
-    }
-
     public var supportsLikeMutation: Bool {
         switch self {
         case .music, .kaset, .kasetPlus: return true
@@ -167,7 +160,7 @@ struct MediaSnapshot: Sendable, Equatable {
     let receivedAt: Date
 }
 
-/// User-configurable lyric font weight controlled by the Settings slider.
+/// User-configurable lyric font weight shared by all lyrics views.
 public enum LyricFontWeightOption: Int, CaseIterable, Codable, Hashable, Sendable, Identifiable {
     case regular = 0
     case medium = 1
@@ -252,7 +245,8 @@ public struct InstrumentalDotsConfig: Equatable, Sendable {
 /// growing smoothly in both glow intensity and wave motion the longer a word is held.
 public struct LyricWordWaveConfig: Equatable, Sendable {
     public var enabled: Bool = true
-    /// Peak Gaussian glow intensity multiplier (`0.0 ... 1.0`, default `0.45`).
+    static let maxGlow = 3.0
+    /// Gaussian glow gain, from zero to three times the original maximum.
     public var glowIntensity: Double = 0.45
     /// Max vertical wave lift in points for long held words (`0.0 ... 8.0 pt`, default `3.5 pt`).
     public var waveHeight: CGFloat = 3.5
@@ -287,6 +281,8 @@ public final class LyricsPlaybackModel {
     public var isLiked = false
     public var isShuffling = false
     public var repeatMode: PlaybackRepeatMode = .off
+    /// Presentation flag for the estimated Apple Music transition window,
+    /// not confirmation of an audio crossfade.
     public var isAutoMixing = false
     public var artworkImage: NSImage? {
         didSet { artworkRevision &+= 1 }

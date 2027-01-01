@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.3.2] - 2026-12-31
+
+- Raised the glow limit to 300% and synced each letter’s lift to the lyric highlight.
+- Adapted KasetPlus’s artwork colour sampling for the mini player and settings preview.
+- The silent preview uses a short excerpt from the current track when available and falls back to “Amazing Grace”.
+- Coalesced shelf and mini player layout changes to reduce repeated window resizing. Guarded the spectrum visualiser against unsupported formats and short buffers.
+- Reduced mini player CPU work and idle wakeups, including when the window is covered or the waveform is silent.
+- Doubled waveform response without softening peaks, matched mini and compact waveform colours to the progress bar, and added an estimated Apple Music transition cue with alternating inward pulses.
+- Added album covers and a three-line actions menu to Up Next. Queue reordering still happens in the source app.
+- Prepared timeline and lyric seeking for Kaset and KasetPlus builds that expose an Apple Events seek command. Existing builds without that command remain unsupported for seeking.
+
+## [1.3.1] - 2026-12-31
+
+- Reorganised settings into Lyrics, Pop-out, Mini player and Sources. Added a silent preview and separate resets for word effects and instrumental dots.
+
 ## [1.0.1] - 2026-12-30
 
 - Added support for both **Kaset** (`com.sertacozercan.Kaset`) and **KasetPlus** (`com.sertacozercan.KasetPlus`) by targeting each player's main process PID directly (resolving `-1712` Apple Event timeouts), allowing macOS's one-time Automation prompt on first query, reading top-level track duration when `currentTrack.duration` is `0`, skipping ads (`isAd`), and using sub-second clock sync for floating-point positions.

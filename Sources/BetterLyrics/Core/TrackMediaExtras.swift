@@ -1,6 +1,7 @@
 import AppKit
 import CoreImage
 import Foundation
+import ImageIO
 import SwiftUI
 
 /// Lightweight off-main-actor fetcher & cache for high-res track artwork, Apple Music animated
@@ -59,12 +60,23 @@ enum TrackMediaExtras {
     private static let cacheLock = NSLock()
     nonisolated(unsafe) private static var enrichmentCache: [String: TrackEnrichment] = [:]
     nonisolated(unsafe) private static var collectionAnimatedCache: [Int: URL?] = [:]
-    nonisolated(unsafe) private static let imageCache: NSCache<NSString, NSImage> = {
-        let cache = NSCache<NSString, NSImage>()
-        cache.countLimit = 48
+    private final class CachedArtwork {
+        let value: ResolvedArtwork
+        init(_ value: ResolvedArtwork) { self.value = value }
+    }
+
+    nonisolated(unsafe) private static let resolvedCache: NSCache<NSString, CachedArtwork> = {
+        let cache = NSCache<NSString, CachedArtwork>()
+        cache.countLimit = 32
+        cache.totalCostLimit = 32 * 1024 * 1024
         return cache
     }()
-    nonisolated(unsafe) private static var resolvedCache: [String: ResolvedArtwork] = [:]
+    nonisolated(unsafe) private static let queueThumbnailCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 48
+        cache.totalCostLimit = 4 * 1024 * 1024
+        return cache
+    }()
 
     // MARK: - Artwork URL Quality Upgrading (Kaset / YouTube Music / Spotify / iTunes)
 
@@ -393,24 +405,42 @@ enum TrackMediaExtras {
 
     // MARK: - Image Loading & Resolution
 
-    static func loadImage(from url: URL) async -> NSImage? {
-        let key = url.absoluteString as NSString
-        if let cached = cachedImage(for: key) {
-            return cached
-        }
+    private static func imageData(from url: URL) async -> Data? {
         do {
             let (data, response) = try await session.data(from: url)
             if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
                 return nil
             }
-            guard let image = NSImage(data: data), image.size.width > 0, image.size.height > 0 else {
-                return nil
-            }
-            storeImage(image, for: key)
-            return image
+            return data
         } catch {
             return nil
         }
+    }
+
+    static func loadQueueThumbnail(from url: URL) async -> NSImage? {
+        let key = url.absoluteString
+        if let hit = cachedQueueThumbnail(key: key) { return hit }
+        guard let data = await imageData(from: url), !Task.isCancelled else { return nil }
+        return decodeQueueThumbnail(data, key: key)
+    }
+
+    static func cachedQueueThumbnail(key: String) -> NSImage? {
+        queueThumbnailCache.object(forKey: key as NSString)
+    }
+
+    // Keep native Music artwork and remote thumbnails on the same small decoded-image budget.
+    static func decodeQueueThumbnail(_ data: Data, key: String) -> NSImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                // A 36 pt row at the maximum 135% scale fits even at 3×.
+                kCGImageSourceThumbnailMaxPixelSize: 160,
+              ] as CFDictionary) else { return nil }
+        let image = NSImage(cgImage: thumbnail, size: .zero)
+        queueThumbnailCache.setObject(image, forKey: key as NSString, cost: thumbnail.bytesPerRow * thumbnail.height)
+        return image
     }
 
     static func resolveArtwork(data: Data, cacheKey: String) -> ResolvedArtwork? {
@@ -430,10 +460,8 @@ enum TrackMediaExtras {
         if let cached = cachedResolved(for: cacheKey) {
             return cached
         }
-        guard let image = await loadImage(from: url) else { return nil }
-        let resolved = buildResolvedArtwork(from: image)
-        storeResolved(resolved, for: cacheKey)
-        return resolved
+        guard let data = await imageData(from: url), !Task.isCancelled else { return nil }
+        return resolveArtwork(data: data, cacheKey: cacheKey)
     }
 
     static func buildResolvedArtwork(from image: NSImage) -> ResolvedArtwork {
@@ -465,9 +493,8 @@ enum TrackMediaExtras {
         }
         let width = 32
         let height = 44
-        var pixels = [UInt8](repeating: 0, count: width * height * 4)
         guard let ctx = CGContext(
-            data: &pixels,
+            data: nil,
             width: width,
             height: height,
             bitsPerComponent: 8,
@@ -479,6 +506,8 @@ enum TrackMediaExtras {
         }
         ctx.interpolationQuality = .low
         ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+        defer { withExtendedLifetime(ctx) {} }
+        guard let pixels = ctx.data?.assumingMemoryBound(to: UInt8.self) else { return false }
 
         // In CGBitmapContext memory, scanline 0 is the top of the image and scanline `height - 1`
         // is the bottom; rows 31..<43 cover the bottom ~28% behind the progress bar & controls.
@@ -527,7 +556,7 @@ enum TrackMediaExtras {
             height: totalHeight,
             bitsPerComponent: 8,
             bytesPerRow: width * 4,
-            space: CGColorSpaceCreateDeviceRGB(),
+            space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else {
             return nil
@@ -570,7 +599,7 @@ enum TrackMediaExtras {
         return NSImage(cgImage: outCG, size: NSSize(width: width, height: totalHeight))
     }
 
-    /// Extracts two complementary vibrant colors from the album cover for the Compact/Mini
+    /// Extracts two tones from the album cover for the Compact/Mini
     /// gradient waveform and Compact progress bar.
     static func extractVibrantGradientColors(from image: NSImage) -> (Color, Color) {
         guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
@@ -578,118 +607,53 @@ enum TrackMediaExtras {
         }
         let width = 24
         let height = 24
-        var pixels = [UInt8](repeating: 0, count: width * height * 4)
         guard let context = CGContext(
-            data: &pixels,
+            data: nil,
             width: width,
             height: height,
             bitsPerComponent: 8,
             bytesPerRow: width * 4,
-            space: CGColorSpaceCreateDeviceRGB(),
+            space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else {
             return (LyricsPlaybackModel.defaultAccentColor, LyricsPlaybackModel.defaultSecondaryAccentColor)
         }
         context.interpolationQuality = .low
         context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+        defer { withExtendedLifetime(context) {} }
+        guard let pixels = context.data?.assumingMemoryBound(to: UInt8.self) else { return (LyricsPlaybackModel.defaultAccentColor, LyricsPlaybackModel.defaultSecondaryAccentColor) }
 
-        struct Bucket {
-            var index: Int
-            var weight: Double = 0
-            var rSum: Double = 0
-            var gSum: Double = 0
-            var bSum: Double = 0
+        // KasetPlus ColorExtractor: weight midtones by saturation. Retain a
+        // full-range average for monochrome and very bright covers.
+        var middle = SIMD3<Double>.zero, all = SIMD3<Double>.zero
+        var weight = 0.0, count = 0.0
+        for idx in stride(from: 0, to: width * height * 4, by: 4) {
+            let alpha = Double(pixels[idx + 3])
+            guard alpha > 128 else { continue }
+            let rgb = SIMD3(Double(pixels[idx]), Double(pixels[idx + 1]), Double(pixels[idx + 2])) / alpha
+            all += rgb
+            count += 1
+            let peak = rgb.max()
+            guard peak > 0.1, peak < 0.95 else { continue }
+            let w = 0.3 + 0.7 * (peak - rgb.min()) / peak
+            middle += rgb * w
+            weight += w
         }
-        var buckets = (0..<18).map { Bucket(index: $0) }
-        var fallbackR = 0.0, fallbackG = 0.0, fallbackB = 0.0, fallbackCount = 0.0
-
-        for idx in stride(from: 0, to: pixels.count, by: 4) {
-            let a = Double(pixels[idx + 3]) / 255.0
-            guard a > 0.5 else { continue }
-            let r = Double(pixels[idx]) / 255.0
-            let g = Double(pixels[idx + 1]) / 255.0
-            let b = Double(pixels[idx + 2]) / 255.0
-
-            let maxC = max(r, max(g, b))
-            let minC = min(r, min(g, b))
-            let delta = maxC - minC
-            let brightness = maxC
-            let saturation = maxC > 0.001 ? delta / maxC : 0
-
-            fallbackR += r
-            fallbackG += g
-            fallbackB += b
-            fallbackCount += 1
-
-            guard saturation > 0.16, brightness > 0.16 else { continue }
-
-            var hue: Double = 0
-            if delta > 0.0001 {
-                if maxC == r {
-                    hue = ((g - b) / delta).truncatingRemainder(dividingBy: 6)
-                } else if maxC == g {
-                    hue = ((b - r) / delta) + 2
-                } else {
-                    hue = ((r - g) / delta) + 4
-                }
-                hue /= 6.0
-                if hue < 0 { hue += 1 }
-            }
-
-            let bin = min(17, max(0, Int(hue * 18.0)))
-            let w = (saturation * saturation) * (0.35 + brightness * 0.65)
-            buckets[bin].weight += w
-            buckets[bin].rSum += r * w
-            buckets[bin].gSum += g * w
-            buckets[bin].bSum += b * w
+        guard count > 0 else {
+            return (LyricsPlaybackModel.defaultAccentColor, LyricsPlaybackModel.defaultSecondaryAccentColor)
         }
-
-        let sorted = buckets.sorted { $0.weight > $1.weight }
-        if let first = sorted.first, first.weight > 0.20 {
-            let pR = first.rSum / first.weight
-            let pG = first.gSum / first.weight
-            let pB = first.bSum / first.weight
-            let primary = liftForDarkSurface(r: pR, g: pG, b: pB)
-
-            if let second = sorted.dropFirst().first(where: { b in
-                let dist = min(abs(b.index - first.index), 18 - abs(b.index - first.index))
-                return dist >= 2 && b.weight > first.weight * 0.14
-            }) {
-                let sR = second.rSum / second.weight
-                let sG = second.gSum / second.weight
-                let sB = second.bSum / second.weight
-                let secondary = liftForDarkSurface(r: sR, g: sG, b: sB)
-                return (primary, secondary)
-            }
-            return (primary, shiftedCompanionColor(r: pR, g: pG, b: pB))
-        }
-
-        if fallbackCount > 0 {
-            let r = fallbackR / fallbackCount
-            let g = fallbackG / fallbackCount
-            let b = fallbackB / fallbackCount
-            return (liftForDarkSurface(r: r, g: g, b: b), shiftedCompanionColor(r: r, g: g, b: b))
-        }
-        return (LyricsPlaybackModel.defaultAccentColor, LyricsPlaybackModel.defaultSecondaryAccentColor)
-    }
-
-    private static func liftForDarkSurface(r: Double, g: Double, b: Double) -> Color {
-        let ns = NSColor(srgbRed: r, green: g, blue: b, alpha: 1.0)
-        var h: CGFloat = 0, s: CGFloat = 0, br: CGFloat = 0, a: CGFloat = 0
-        ns.getHue(&h, saturation: &s, brightness: &br, alpha: &a)
-        let boostedS = s < 0.10 ? s : min(0.84, max(0.38, s * 1.12))
-        let boostedB = min(0.98, max(0.72, br * 1.16))
-        return Color(hue: Double(h), saturation: Double(boostedS), brightness: Double(boostedB))
-    }
-
-    private static func shiftedCompanionColor(r: Double, g: Double, b: Double) -> Color {
-        let ns = NSColor(srgbRed: r, green: g, blue: b, alpha: 1.0)
-        var h: CGFloat = 0, s: CGFloat = 0, br: CGFloat = 0, a: CGFloat = 0
-        ns.getHue(&h, saturation: &s, brightness: &br, alpha: &a)
-        let shiftedH = (h + 0.09).truncatingRemainder(dividingBy: 1.0)
-        let boostedS = s < 0.10 ? s : min(0.82, max(0.36, s * 1.05))
-        let boostedB = min(0.98, max(0.76, br * 1.22))
-        return Color(hue: Double(shiftedH), saturation: Double(boostedS), brightness: Double(boostedB))
+        let rgb = weight > 0 ? middle / weight : all / count
+        let ns = NSColor(srgbRed: rgb.x, green: rgb.y, blue: rgb.z, alpha: 1)
+        var hue: CGFloat = 0, saturation: CGFloat = 0, brightness: CGFloat = 0
+        ns.getHue(&hue, saturation: &saturation, brightness: &brightness, alpha: nil)
+        // Keep the waveform visible. The backdrop applies its own darkness
+        // slider, so preserve the two-to-one tonal ratio at full brightness.
+        let sat = min(1, saturation * 1.2)
+        let value = min(1, 0.62 + brightness * 0.38)
+        return (
+            Color(hue: hue, saturation: sat, brightness: value),
+            Color(hue: hue, saturation: sat, brightness: value * 0.5)
+        )
     }
 
     private static func normalizeMatch(_ s: String) -> String {
@@ -722,24 +686,14 @@ enum TrackMediaExtras {
         collectionAnimatedCache[id] = value
     }
 
-    private static func cachedImage(for key: NSString) -> NSImage? {
-        cacheLock.lock(); defer { cacheLock.unlock() }
-        return imageCache.object(forKey: key)
-    }
-
-    private static func storeImage(_ image: NSImage, for key: NSString) {
-        cacheLock.lock(); defer { cacheLock.unlock() }
-        imageCache.setObject(image, forKey: key)
-    }
-
     private static func cachedResolved(for key: String) -> ResolvedArtwork? {
-        cacheLock.lock(); defer { cacheLock.unlock() }
-        return resolvedCache[key]
+        resolvedCache.object(forKey: key as NSString)?.value
     }
 
     private static func storeResolved(_ value: ResolvedArtwork, for key: String) {
-        cacheLock.lock(); defer { cacheLock.unlock() }
-        if resolvedCache.count > 32 { resolvedCache.removeAll(keepingCapacity: true) }
-        resolvedCache[key] = value
+        let artworkBytes = value.pixelWidth * value.pixelHeight * 4
+        let backdropBytes = value.blurredImage === value.image
+            ? 0 : Int(value.blurredImage.size.width * value.blurredImage.size.height) * 4
+        resolvedCache.setObject(CachedArtwork(value), forKey: key as NSString, cost: artworkBytes + backdropBytes)
     }
 }

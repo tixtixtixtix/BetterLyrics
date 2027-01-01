@@ -3,7 +3,7 @@ import CoreAudio
 import Foundation
 
 /// Real-time 6-band system audio spectrum tap using macOS 14.2+'s public CoreAudio Process Tap API
-/// (`CATapDescription` + `AudioHardwareCreateProcessTap`) and `Accelerate` vDSP 1024-point real FFT.
+/// (`CATapDescription` + `AudioHardwareCreateProcessTap`) and `Accelerate` vDSP 2048-point real FFT.
 ///
 /// - Zero private APIs, zero audio muting (`.unmuted`), private invisible aggregate device.
 /// - Reference-counted: automatically creates the tap only while a live waveform is actively playing
@@ -22,21 +22,23 @@ final class LiveAudioSpectrumTap: @unchecked Sendable {
     private var tapUnavailable = false
 
     // Shared 6-band normalized spectrum levels (0 = silence/dots, 1 = full peak)
-    private var levels: [Float] = [Float](repeating: 0, count: bandCount)
+    private var levels = SIMD8<Float>.zero
     private var lastAudioTimestamp: CFTimeInterval = 0
 
     // CoreAudio handles (mutated only under `audioQueue`)
     private var tapID: AudioObjectID = kAudioObjectUnknown
     private var aggregateDeviceID: AudioObjectID = kAudioObjectUnknown
     private var ioProcID: AudioDeviceIOProcID?
-    private var sampleRate: Double = 48_000
-    private var channelsPerFrame: Int = 2
+    private var sampleRate: Double = 48_000 {
+        didSet { updateBandBins() }
+    }
+    private var bandBins: [Range<Int>] = []
     private var isNonInterleaved: Bool = false
 
     // Preallocated FFT workspace (touched only on `audioQueue`)
-    private let fftSize = 1024
-    private let log2n: vDSP_Length = 10
-    private let halfN = 512
+    private let fftSize = 2048
+    private let log2n: vDSP_Length = 11
+    private let halfN = 1024
     private var fftSetup: FFTSetup?
     private var ringBuffer: [Float]
     private var ringWriteIndex = 0
@@ -47,8 +49,7 @@ final class LiveAudioSpectrumTap: @unchecked Sendable {
     private var magnitudes: [Float]
     private var lastFFTTime: CFTimeInterval = 0
     private var runningPeakDB: Float = -24.0
-    private var bandAvgDB: [Float]
-    private var prevBandDB: [Float]
+    private var prevBandDB = SIMD8<Float>(repeating: -80)
 
     // 6 musically balanced logarithmic frequency band edges (Hz)
     private static let bandEdgesHz: [(Double, Double)] = [
@@ -70,10 +71,9 @@ final class LiveAudioSpectrumTap: @unchecked Sendable {
         realPart = [Float](repeating: 0, count: halfN)
         imagPart = [Float](repeating: 0, count: halfN)
         magnitudes = [Float](repeating: 0, count: halfN)
-        bandAvgDB = [Float](repeating: -42.0, count: Self.bandCount)
-        prevBandDB = [Float](repeating: -65.0, count: Self.bandCount)
         vDSP_hann_window(&hannWindow, vDSP_Length(fftSize), Int32(vDSP_HANN_NORM))
         fftSetup = vDSP_create_fftsetup(log2n, FFTRadix(kFFTRadix2))
+        updateBandBins()
     }
 
     deinit {
@@ -128,16 +128,12 @@ final class LiveAudioSpectrumTap: @unchecked Sendable {
         }
     }
 
-    /// Returns the latest 6 normalized band levels (`0...1`) and whether the live tap is healthy.
-    func snapshot() -> (levels: [Float], isLiveAvailable: Bool) {
+    /// Returns six measured bands. A stopped, denied, or stale tap is silence, not a simulated beat.
+    func snapshot() -> SIMD8<Float> {
         stateLock.lock()
         defer { stateLock.unlock() }
-        // If no fresh audio callback arrived within 0.35s, treat as silence (dots).
-        let stale = (CFAbsoluteTimeGetCurrent() - lastAudioTimestamp) > 0.35
-        if stale {
-            return ([Float](repeating: 0, count: Self.bandCount), !tapUnavailable)
-        }
-        return (levels, !tapUnavailable)
+        guard !tapUnavailable, CFAbsoluteTimeGetCurrent() - lastAudioTimestamp < 0.15 else { return .zero }
+        return levels
     }
 
     // MARK: - CoreAudio Process Tap Lifecycle (always runs on `audioQueue`)
@@ -145,7 +141,9 @@ final class LiveAudioSpectrumTap: @unchecked Sendable {
     private func startTapLocked() {
         guard !isTapRunning else { return }
 
-        guard #available(macOS 14.2, *) else {
+        guard #available(macOS 14.2, *),
+              let reason = Bundle.main.object(forInfoDictionaryKey: "NSAudioCaptureUsageDescription") as? String,
+              !reason.isEmpty else {
             setTapUnavailable(true)
             return
         }
@@ -176,14 +174,16 @@ final class LiveAudioSpectrumTap: @unchecked Sendable {
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
-        if AudioObjectGetPropertyData(createdTap, &fmtAddr, 0, nil, &propSize, &fmt) == noErr {
-            sampleRate = fmt.mSampleRate > 8000 ? fmt.mSampleRate : 48_000
-            channelsPerFrame = max(1, Int(fmt.mChannelsPerFrame))
+        if AudioObjectGetPropertyData(createdTap, &fmtAddr, 0, nil, &propSize, &fmt) == noErr,
+           fmt.mFormatID == kAudioFormatLinearPCM, fmt.mBitsPerChannel == 32,
+           fmt.mFormatFlags & kAudioFormatFlagIsFloat != 0,
+           fmt.mSampleRate.isFinite, fmt.mSampleRate >= 8000 {
+            sampleRate = fmt.mSampleRate
             isNonInterleaved = (fmt.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
         } else {
-            sampleRate = 48_000
-            channelsPerFrame = 2
-            isNonInterleaved = false
+            AudioHardwareDestroyProcessTap(createdTap)
+            setTapUnavailable(true)
+            return
         }
 
         let aggDesc: [String: Any] = [
@@ -234,10 +234,8 @@ final class LiveAudioSpectrumTap: @unchecked Sendable {
         isTapRunning = true
         ringWriteIndex = 0
         runningPeakDB = -24.0
-        for i in 0..<Self.bandCount {
-            bandAvgDB[i] = -42.0
-            prevBandDB[i] = -65.0
-        }
+        lastFFTTime = 0
+        prevBandDB = SIMD8<Float>(repeating: -80)
         for i in 0..<fftSize { ringBuffer[i] = 0 }
         setTapUnavailable(false)
     }
@@ -283,15 +281,11 @@ final class LiveAudioSpectrumTap: @unchecked Sendable {
             guard let buf0 = list[0].mData?.assumingMemoryBound(to: Float.self) else { return }
             let n = Int(list[0].mDataByteSize) / MemoryLayout<Float>.size
             guard n > 0 else { return }
-            frameCount = n
             let buf1: UnsafeMutablePointer<Float>? = (list.count > 1)
                 ? list[1].mData?.assumingMemoryBound(to: Float.self)
                 : nil
-            for i in 0..<n {
-                let sample: Float = if let buf1 { (buf0[i] + buf1[i]) * 0.5 } else { buf0[i] }
-                ringBuffer[ringWriteIndex] = sample
-                ringWriteIndex = (ringWriteIndex + 1) & (fftSize - 1)
-            }
+            frameCount = buf1 == nil ? n : min(n, Int(list[1].mDataByteSize) / MemoryLayout<Float>.size)
+            appendPCM(buf0, right: buf1.map { UnsafePointer($0) }, stride: 1, count: frameCount)
         } else {
             // Interleaved float32 (typical 2-channel stereo `flags == 9`)
             let buf = list[0]
@@ -301,13 +295,8 @@ final class LiveAudioSpectrumTap: @unchecked Sendable {
             let frames = totalFloats / ch
             guard frames > 0 else { return }
             frameCount = frames
-            if ch == 2 {
-                for f in 0..<frames {
-                    let base = f * 2
-                    let sample = (ptr[base] + ptr[base + 1]) * 0.5
-                    ringBuffer[ringWriteIndex] = sample
-                    ringWriteIndex = (ringWriteIndex + 1) & (fftSize - 1)
-                }
+            if ch <= 2 {
+                appendPCM(ptr, right: ch == 2 ? UnsafePointer(ptr + 1) : nil, stride: ch, count: frames)
             } else {
                 let invCh = 1.0 / Float(ch)
                 for f in 0..<frames {
@@ -322,43 +311,77 @@ final class LiveAudioSpectrumTap: @unchecked Sendable {
 
         guard frameCount > 0 else { return }
 
-        // Throttle FFT analysis to ~60 Hz (every >= 14 ms) to keep CPU < 0.3%.
+        // Bound FFT work independently of the hardware callback rate.
         let now = CFAbsoluteTimeGetCurrent()
-        guard (now - lastFFTTime) >= 0.014 else { return }
+        let elapsed = now - lastFFTTime
+        guard elapsed >= 1.0 / 60.0 else { return }
         lastFFTTime = now
 
-        computeSpectrumBands(at: now)
+        computeSpectrumBands(at: now, elapsed: Float(min(0.1, elapsed)))
     }
 
-    private func computeSpectrumBands(at now: CFTimeInterval) {
-        guard let fftSetup else { return }
-
-        // Unroll circular ring buffer into linear `windowed` array in chronological order.
-        let tailCount = fftSize - ringWriteIndex
-        ringBuffer.withUnsafeBufferPointer { src in
-            windowed.withUnsafeMutableBufferPointer { dst in
-                guard let srcBase = src.baseAddress, let dstBase = dst.baseAddress else { return }
-                dstBase.update(from: srcBase + ringWriteIndex, count: tailCount)
-                if ringWriteIndex > 0 {
-                    (dstBase + tailCount).update(from: srcBase, count: ringWriteIndex)
+    private func appendPCM(_ left: UnsafePointer<Float>, right: UnsafePointer<Float>?, stride: Int, count: Int) {
+        let capacity = fftSize
+        let oldestDiscarded = max(0, count - capacity)
+        var read = oldestDiscarded
+        var write = (ringWriteIndex + oldestDiscarded) & (capacity - 1)
+        ringBuffer.withUnsafeMutableBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return }
+            var half: Float = 0.5
+            while read < count {
+                let length = min(count - read, capacity - write)
+                if let right {
+                    vDSP_vasm(left + read * stride, stride, right + read * stride, stride,
+                              &half, base + write, 1, vDSP_Length(length))
+                } else {
+                    (base + write).update(from: left + read, count: length)
                 }
+                read += length
+                write = (write + length) & (capacity - 1)
             }
         }
+        ringWriteIndex = write
+    }
 
-        // Fast silence gate before FFT: check peak time-domain amplitude.
+    private func updateBandBins() {
+        let binHz = sampleRate / Double(fftSize)
+        bandBins = Self.bandEdgesHz.map { lowHz, highHz in
+            let lower = min(halfN, max(1, Int(ceil(lowHz / binHz))))
+            let upper = min(halfN, max(lower, Int(ceil(highHz / binHz))))
+            return lower..<upper
+        }
+    }
+
+    private func computeSpectrumBands(at now: CFTimeInterval, elapsed: Float) {
+        guard let fftSetup else { return }
+
+        // Peak magnitude is independent of ring order: skip the copy as well as the FFT for silence.
         var timePeak: Float = 0
-        vDSP_maxmgv(windowed, 1, &timePeak, vDSP_Length(fftSize))
+        vDSP_maxmgv(ringBuffer, 1, &timePeak, vDSP_Length(fftSize))
         if timePeak < 0.00035 {
-            for i in 0..<Self.bandCount { prevBandDB[i] = -65.0 }
+            prevBandDB = SIMD8<Float>(repeating: -80)
+            runningPeakDB = max(-58, runningPeakDB - 16 * elapsed)
             stateLock.lock()
-            for i in 0..<Self.bandCount { levels[i] = 0 }
+            levels = .zero
             lastAudioTimestamp = now
             stateLock.unlock()
             return
         }
 
-        // Apply Hann window and run 1024-point real-to-complex FFT.
-        vDSP_vmul(windowed, 1, hannWindow, 1, &windowed, 1, vDSP_Length(fftSize))
+        // Unroll the ring and apply its Hann window in one pass per contiguous segment.
+        let headCount = ringWriteIndex
+        let tailCount = fftSize - headCount
+        ringBuffer.withUnsafeBufferPointer { src in
+            hannWindow.withUnsafeBufferPointer { hann in
+                windowed.withUnsafeMutableBufferPointer { dst in
+                    guard let src = src.baseAddress, let hann = hann.baseAddress, let dst = dst.baseAddress else { return }
+                    vDSP_vmul(src + headCount, 1, hann, 1, dst, 1, vDSP_Length(tailCount))
+                    if headCount > 0 {
+                        vDSP_vmul(src, 1, hann + tailCount, 1, dst + tailCount, 1, vDSP_Length(headCount))
+                    }
+                }
+            }
+        }
 
         realPart.withUnsafeMutableBufferPointer { rBuf in
             imagPart.withUnsafeMutableBufferPointer { iBuf in
@@ -377,57 +400,41 @@ final class LiveAudioSpectrumTap: @unchecked Sendable {
 
         // Normalize FFT power (`vDSP_fft_zrip` scales forward amplitudes by 2x, so power by 4 * N^2).
         let invScale: Float = 1.0 / Float(fftSize * fftSize)
-        let binHz = sampleRate / Double(fftSize)
-
-        var bandDBs = [Float](repeating: -80, count: Self.bandCount)
+        var bandDBs = SIMD8<Float>(repeating: -120)
         var frameMaxDB: Float = -80
 
-        for b in 0..<Self.bandCount {
-            let (lowHz, highHz) = Self.bandEdgesHz[b]
-            let loBin = max(1, Int((lowHz / binHz).rounded(.down)))
-            let hiBin = min(halfN - 1, max(loBin, Int((highHz / binHz).rounded(.up))))
-            var sumMag: Float = 0
-            var maxMag: Float = 0
-            for bin in loBin...hiBin {
-                let m = magnitudes[bin]
-                sumMag += m
-                if m > maxMag { maxMag = m }
+        magnitudes.withUnsafeBufferPointer { bins in
+            guard let base = bins.baseAddress else { return }
+            for (b, range) in bandBins.enumerated() where !range.isEmpty {
+                var sumMag: Float = 0
+                var maxMag: Float = 0
+                let first = base + range.lowerBound
+                let length = vDSP_Length(range.count)
+                vDSP_sve(first, 1, &sumMag, length)
+                vDSP_maxv(first, 1, &maxMag, length)
+                let avgPower = (sumMag / Float(range.count)) * invScale
+                let peakPower = maxMag * invScale
+                let effectivePower = avgPower * 0.55 + peakPower * 0.45
+                let rms = sqrt(max(1e-12, effectivePower)) * Self.bandGains[b]
+                let db = 20.0 * log10(rms)
+                bandDBs[b] = db
+                if db > frameMaxDB { frameMaxDB = db }
             }
-            let avgPower = (sumMag / Float(hiBin - loBin + 1)) * invScale
-            let peakPower = maxMag * invScale
-            let effectivePower = avgPower * 0.55 + peakPower * 0.45
-            let rms = sqrt(max(1e-12, effectivePower)) * Self.bandGains[b]
-            let db = 20.0 * log10(rms)
-            bandDBs[b] = db
-            if db > frameMaxDB { frameMaxDB = db }
         }
 
-        // Track live loudness ceiling freely (from quiet acoustic passages up to loud masters)
-        // so bars never flat-top together while preserving crisp inter-band movement.
-        if frameMaxDB > runningPeakDB {
-            runningPeakDB = runningPeakDB * 0.65 + frameMaxDB * 0.35
-        } else {
-            runningPeakDB = max(-44.0, runningPeakDB - 0.14)
-        }
-        let ceilingDB = runningPeakDB + 2.0
-        let floorDB = ceilingDB - 30.0
-        let span = max(18.0, ceilingDB - floorDB)
-
-        var nextLevels = [Float](repeating: 0, count: Self.bandCount)
+        // A shared, slowly recovering gain keeps quiet tracks legible without giving silent
+        // bands their own artificial baseline. Leave headroom for actual onset energy.
+        runningPeakDB = max(-58, frameMaxDB, runningPeakDB - 16 * elapsed)
+        let floorDB = runningPeakDB - 38
+        var nextLevels = SIMD8<Float>.zero
         for b in 0..<Self.bandCount {
             let db = bandDBs[b]
-            bandAvgDB[b] = bandAvgDB[b] * 0.965 + db * 0.035
-            let fluxDB = max(0.0, db - prevBandDB[b])
+            let energy = max(0, min(1, (db - floorDB) / 38))
+            let onset = max(0, min(1, (db - prevBandDB[b] - 1.5) / 12))
             prevBandDB[b] = db
-
-            let globalNorm = max(0.0, min(1.0, (db - floorDB) / span))
-            let localContrast = max(0.0, min(1.0, (db - (bandAvgDB[b] - 9.0)) / 18.0))
-            let transientBoost = min(0.32, fluxDB * 0.042)
-
-            let combined = globalNorm * 0.56 + localContrast * 0.34 + transientBoost
-            let softKnee = 1.0 - expf(-2.15 * max(0.0, combined))
-            let shaped = min(1.0, softKnee * 1.12) * Self.archEnvelope[b]
-            nextLevels[b] = shaped < 0.02 ? 0 : shaped
+            let level = energy * (0.78 + 0.22 * onset)
+            // Keep the full 2× response until the bar hits its physical height limit.
+            nextLevels[b] = min(1, 2 * powf(level, 1.25) * Self.archEnvelope[b])
         }
 
         stateLock.lock()

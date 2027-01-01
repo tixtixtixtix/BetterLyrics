@@ -424,7 +424,7 @@ struct ExpandedLyricsStage: View {
     }
 }
 
-private struct LyricRow: View {
+struct LyricRow: View {
     let song: LyricsPlaybackModel
     let placed: PlacedLine
     let lyricsRevision: Int
@@ -650,7 +650,9 @@ private enum LyricWordGlowBitmapCache {
     static let glyphPad: CGFloat = 4
     private static let maxWordEntries = 32
     private static let maxCharGlowEntries = 180
-    private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private nonisolated static let glowQueue = DispatchQueue(label: "better-lyrics.glyph-glow", qos: .userInitiated)
+    // These tiny buffers don't need a GPU dispatch and synchronous readback for every glyph.
+    private nonisolated static let ciContext = CIContext(options: [.useSoftwareRenderer: true])
 
     struct WordKey: Hashable {
         let lyricsRevision: Int
@@ -679,7 +681,7 @@ private enum LyricWordGlowBitmapCache {
     private static var wordOrder: [WordKey] = []
     private static var wordStorage: [WordKey: Entry] = [:]
     private static var charGlowOrder: [CharGlowKey] = []
-    private static var charGlowStorage: [CharGlowKey: Entry] = [:]
+    private static var charGlowStorage: [CharGlowKey: CGImage] = [:]
 
     static func wordGlyphImage(
         for spans: [PlacedSpan],
@@ -763,54 +765,71 @@ private enum LyricWordGlowBitmapCache {
         return (key, entry)
     }
 
-    /// Generates and caches a pure `CIGaussianBlur` aura bitmap for a single sliced letter of a
-    /// belted word so each rising character carries an unclipped circular glow halo with 0% CPU.
-    static func charGlowImage(
-        from wordEntry: Entry,
-        wordKey: WordKey,
-        charIndex: Int,
-        sliceMinX: CGFloat,
-        sliceWidth: CGFloat,
-        fontSize: CGFloat
-    ) -> Entry? {
-        let key = CharGlowKey(wordKey: wordKey, charIndex: charIndex)
-        if let hit = charGlowStorage[key] { return hit }
+    struct GlowGeometry: Sendable {
+        let crop: CGRect
+        let bounds: CGRect
+        let blurSigma: CGFloat
+        let padPx: CGFloat
+        let scale: CGFloat
 
-        let scale = wordEntry.scale
-        let wordPxW = wordEntry.image.width
-        let wordPxH = wordEntry.image.height
-        let cropX = max(0, min(wordPxW - 1, Int((sliceMinX * scale).rounded())))
-        let cropMaxX = max(cropX + 1, min(wordPxW, Int(((sliceMinX + sliceWidth) * scale).rounded())))
-        let cropPxW = max(1, cropMaxX - cropX)
-        guard let cropped = wordEntry.image.cropping(to: CGRect(x: cropX, y: 0, width: cropPxW, height: wordPxH)) else {
-            return nil
+        var pad: CGFloat { padPx / scale }
+        var size: CGSize { CGSize(width: bounds.width / scale, height: bounds.height / scale) }
+    }
+
+    static func glowGeometry(for word: Entry, minX: CGFloat, width: CGFloat, fontSize: CGFloat) -> GlowGeometry {
+        let scale = word.scale
+        let cropX = max(0, min(word.image.width - 1, Int((minX * scale).rounded())))
+        let cropMaxX = max(cropX + 1, min(word.image.width, Int(((minX + width) * scale).rounded())))
+        let crop = CGRect(x: cropX, y: 0, width: cropMaxX - cropX, height: word.image.height)
+        let sigma = min(7.8, max(4.4, fontSize * 0.28))
+        let padPx = ceil((ceil(sigma * 3.4) + 4) * scale)
+        let bounds = CGRect(x: 0, y: 0, width: crop.width + padPx * 2, height: crop.height + padPx * 2)
+        return GlowGeometry(crop: crop, bounds: bounds, blurSigma: sigma * scale, padPx: padPx, scale: scale)
+    }
+
+    private static var pendingGlows: [CharGlowKey: [@MainActor (CGImage) -> Void]] = [:]
+
+    /// Install cached glows immediately, but never wait for a cold blur in an AppKit view update.
+    static func loadGlow(for key: CharGlowKey, image: CGImage, geometry: GlowGeometry, apply: @escaping @MainActor (CGImage) -> Void) {
+        if let hit = charGlowStorage[key] {
+            apply(hit)
+            return
         }
+        if pendingGlows[key] != nil {
+            pendingGlows[key]?.append(apply)
+            return
+        }
+        pendingGlows[key] = [apply]
+        glowQueue.async {
+            let result = autoreleasepool { renderGlow(image: image, geometry: geometry) }
+            DispatchQueue.main.async {
+                let callbacks = pendingGlows.removeValue(forKey: key) ?? []
+                guard let result else { return }
+                if charGlowOrder.count >= maxCharGlowEntries, let oldest = charGlowOrder.first {
+                    charGlowOrder.removeFirst()
+                    charGlowStorage.removeValue(forKey: oldest)
+                }
+                charGlowOrder.append(key)
+                charGlowStorage[key] = result
+                for apply in callbacks { apply(result) }
+            }
+        }
+    }
 
-        let blurSigma = min(7.8, max(4.4, fontSize * 0.28))
-        let glowPad = ceil(blurSigma * 3.4) + 4
-        let glowPadPx = Int(ceil(glowPad * scale))
-        let outPxW = cropPxW + glowPadPx * 2
-        let outPxH = wordPxH + glowPadPx * 2
-        let fullRect = CGRect(x: 0, y: 0, width: outPxW, height: outPxH)
-
+    private nonisolated static func renderGlow(image: CGImage, geometry: GlowGeometry) -> CGImage? {
+        guard let cropped = image.cropping(to: geometry.crop) else { return nil }
         let shifted = CIImage(cgImage: cropped)
-            .transformed(by: CGAffineTransform(translationX: CGFloat(glowPadPx), y: CGFloat(glowPadPx)))
+            .transformed(by: CGAffineTransform(translationX: geometry.padPx, y: geometry.padPx))
+        // Give the cached blur headroom for gain above 100%. CALayer opacity
+        // alone clips at one, so animate a normalized fraction of this halo.
+        let gain = CGFloat(LyricWordWaveConfig.maxGlow)
         let blurredCI = shifted
-            .applyingGaussianBlur(sigma: Double(blurSigma * scale))
-            .cropped(to: fullRect)
-        guard let cgImage = ciContext.createCGImage(blurredCI, from: fullRect) else { return nil }
-
-        let logicalW = CGFloat(outPxW) / scale
-        let logicalH = CGFloat(outPxH) / scale
-        let entry = Entry(image: cgImage, logicalSize: CGSize(width: logicalW, height: logicalH), pad: CGFloat(glowPadPx) / scale, scale: scale)
-
-        if charGlowOrder.count >= maxCharGlowEntries, let oldest = charGlowOrder.first {
-            charGlowOrder.removeFirst()
-            charGlowStorage.removeValue(forKey: oldest)
-        }
-        charGlowOrder.append(key)
-        charGlowStorage[key] = entry
-        return entry
+            .applyingGaussianBlur(sigma: Double(geometry.blurSigma))
+            .applyingFilter("CIColorMatrix", parameters: [
+                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: gain)
+            ])
+            .cropped(to: geometry.bounds)
+        return ciContext.createCGImage(blurredCI, from: geometry.bounds)
     }
 }
 
@@ -1177,8 +1196,10 @@ private final class WordSyncedBlockNSView: NSView {
             || (self.nsFont.fontDescriptor.hash != nsFont.fontDescriptor.hash)
         let beltedMembershipChanged = geometryChanged
             || !hasConfiguredOnce
+            || (isCurrent && !wasCurrent && !hasBuiltBeltedLayers)
             || (oldWaveConfig.enabled != wordWaveConfig.enabled)
             || abs(oldWaveConfig.minDuration - wordWaveConfig.minDuration) > 0.001
+        let glowEnabledChanged = (oldWaveConfig.glowIntensity > 0.005) != (wordWaveConfig.glowIntensity > 0.005)
         let waveParamsChanged = (oldWaveConfig != wordWaveConfig)
         let colorChanged = (oldColorKey != colorKey)
 
@@ -1207,7 +1228,9 @@ private final class WordSyncedBlockNSView: NSView {
             tearDownPhraseLayers()
         }
         if beltedMembershipChanged {
-            beltedWords = Self.extractBeltedWords(from: block, config: wordWaveConfig)
+            // Newly mounted inactive rows use the plain bitmap; prepare per-character layers
+            // only on activation. Previously active rows keep their layers for the fade-out.
+            beltedWords = isCurrent ? Self.extractBeltedWords(from: block, config: wordWaveConfig) : []
             beltedSpanIndices = Set(beltedWords.flatMap(\.spanIndices))
             tearDownBeltedLayers()
         }
@@ -1217,7 +1240,7 @@ private final class WordSyncedBlockNSView: NSView {
         if bitmapUpdated && hasBuiltPhraseLayers {
             applyGlyphImageToPhraseLayers()
         }
-        if !beltedWords.isEmpty && (!hasBuiltBeltedLayers || bitmapUpdated || colorChanged) {
+        if !beltedWords.isEmpty && (!hasBuiltBeltedLayers || bitmapUpdated || colorChanged || glowEnabledChanged) {
             rebuildBeltedWordLayers(scale: scale)
         }
 
@@ -1503,32 +1526,29 @@ private final class WordSyncedBlockNSView: NSView {
                 var glowMaskCenterOffset: CGFloat = 0
                 var glowPad: CGFloat = 0
 
-                if inkIsLight,
-                   let charGlow = LyricWordGlowBitmapCache.charGlowImage(
-                    from: wordEntry,
-                    wordKey: wordKey,
-                    charIndex: slice.charIndex,
-                    sliceMinX: slice.sliceMinXInBitmap,
-                    sliceWidth: slice.sliceWidth,
-                    fontSize: fontSize
-                   ) {
-                    let gLayer = CALayer()
-                    gLayer.contents = charGlow.image
-                    gLayer.contentsScale = charGlow.scale
-                    gLayer.frame = CGRect(
-                        x: -charGlow.pad,
-                        y: -charGlow.pad,
-                        width: charGlow.logicalSize.width,
-                        height: charGlow.logicalSize.height
+                if inkIsLight && wordWaveConfig.glowIntensity > 0.005 {
+                    let glow = LyricWordGlowBitmapCache.glowGeometry(
+                        for: wordEntry, minX: slice.sliceMinXInBitmap, width: slice.sliceWidth, fontSize: fontSize
                     )
+                    let glowKey = LyricWordGlowBitmapCache.CharGlowKey(wordKey: wordKey, charIndex: slice.charIndex)
+                    let gLayer = CALayer()
+                    gLayer.contentsScale = glow.scale
+                    gLayer.frame = CGRect(origin: CGPoint(x: -glow.pad, y: -glow.pad), size: glow.size)
+                    LyricWordGlowBitmapCache.loadGlow(for: glowKey, image: wordEntry.image, geometry: glow) { [weak gLayer] image in
+                        guard let gLayer else { return }
+                        CATransaction.begin()
+                        CATransaction.setDisableActions(true)
+                        gLayer.contents = image
+                        CATransaction.commit()
+                    }
                     gLayer.opacity = 0
                     gLayer.isHidden = !isCurrent
                     gLayer.allowsEdgeAntialiasing = true
 
-                    let gHalfFeather = max(halfFeather, charGlow.pad * 0.55)
+                    let gHalfFeather = max(halfFeather, glow.pad * 0.55)
                     let (gMask, gCenterOffset) = makeSweepMaskLayer(
-                        width: max(charGlow.logicalSize.width, wordLogicalW + charGlow.pad * 2) + 64,
-                        height: charGlow.logicalSize.height,
+                        width: max(glow.size.width, wordLogicalW + glow.pad * 2) + 64,
+                        height: glow.size.height,
                         halfFeather: gHalfFeather
                     )
                     gMask.position = CGPoint(x: -gHalfFeather - 2 - gCenterOffset, y: 0)
@@ -1538,7 +1558,7 @@ private final class WordSyncedBlockNSView: NSView {
                     glowLayer = gLayer
                     glowMask = gMask
                     glowMaskCenterOffset = gCenterOffset
-                    glowPad = charGlow.pad
+                    glowPad = glow.pad
                 }
 
                 let dimChar = CALayer()
@@ -1681,7 +1701,7 @@ private final class WordSyncedBlockNSView: NSView {
             let start = first.span.start
             let end = max(last.span.end, start)
             let dur = end - start
-            if dur >= minDur {
+            if dur.isFinite, dur >= minDur, dur <= 120 {
                 let letterCount = group.reduce(0) { acc, pair in
                     acc + pair.span.span.text.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }.count
                 }
@@ -1847,44 +1867,23 @@ private final class WordSyncedBlockNSView: NSView {
         slice: BeltedCharSlice
     ) -> (dy: CGFloat, scale: CGFloat, glowAlpha: Float) {
         let dur = max(0.05, word.end - word.start)
-        // Gentle cohesive wave propagation across the word (capped so long words flow like one ribbon
-        // instead of breaking apart into separate steps between adjacent characters).
-        let maxLag = min(0.32, dur * 0.42)
-        let charLag = slice.normCenter * maxLag
-        let enterStart = (word.start + charLag) - 0.16
-        let enterEnd = (word.start + charLag) + min(0.46, max(0.26, dur * 0.42))
-        let exitLag = slice.normCenter * min(0.14, maxLag * 0.45)
-        let exitStart = (word.end - 0.08) + exitLag
-        let exitEnd = (word.end + 0.52) + exitLag
-
-        if t <= enterStart || t >= exitEnd {
-            return (0, 1.0, 0)
-        }
-
-        let eIn = Self.smootherstep(enterStart, enterEnd, t)
-        let eOut = 1.0 - Self.smootherstep(exitStart, exitEnd, t)
-        let env = eIn * eOut
-
-        // Progressive crescendo as the note is held longer: starts soft (~0.32x) and blooms
-        // smoothly to 1.0x as the sustained lyric deepens.
-        let holdProgress = min(1.0, max(0.0, (t - word.start) / dur))
-        let holdCurve = Self.smootherstep(0.0, 1.0, holdProgress)
-        let holdBuild = 0.32 + 0.68 * holdCurve
-
-        // Slow, weightless Apple Music flowing wave (gentle ~65° arch across the whole word so
-        // adjacent letters stay visually connected like silk floating on water).
-        let phase = (t - word.start) * 2.35 - slice.normCenter * 1.15
-        let waveFlow = 0.84 + 0.16 * sin(phase)
-        let scaleFlow = 0.88 + 0.12 * sin(phase)
-
+        // Each glyph crests as its own sweep finishes. A smaller shared lift
+        // holds the word together until the last syllable releases.
+        let crest = min(word.end, max(word.start, slice.charEnd))
+        let rise = min(0.52, max(0.22, dur * 0.23))
+        let attack = max(word.start - 0.16, min(slice.charStart, crest - rise))
+        let release = min(word.end + 0.58, crest + min(0.85, dur * 0.48 + 0.22))
+        let pulse = Self.smootherstep(attack, crest, t)
+            * (1 - Self.smootherstep(crest, release, t))
+        let tail = word.end + 0.32 + 0.22 * slice.normCenter
+        let hold = Self.smootherstep(word.start - 0.12, word.start + min(0.4, dur * 0.5), t)
+            * (1 - Self.smootherstep(word.end - 0.08, tail, t))
         let growth = word.durationGrowth
-        let liftAmp = Double(wordWaveConfig.waveHeight) * growth
-        let scaleAmp = Double(wordWaveConfig.waveScale) * growth
-        let glowAmp = wordWaveConfig.glowIntensity * 0.88 * growth
-
-        let dy = -CGFloat(liftAmp * env * holdBuild * waveFlow)
-        let sc = CGFloat(1.0 + scaleAmp * env * holdBuild * scaleFlow)
-        let glow = Float(min(0.92, max(0.0, glowAmp * env * holdBuild)))
+        let dy = -wordWaveConfig.waveHeight * growth * (0.36 * hold + 0.64 * pulse)
+        let sc = 1 + wordWaveConfig.waveScale * growth * (0.55 * hold + 0.45 * pulse)
+        let bloom = Self.smootherstep(word.start, word.end, t)
+        let gain = wordWaveConfig.glowIntensity / LyricWordWaveConfig.maxGlow
+        let glow = Float(gain * growth * (hold * (0.34 + 0.46 * bloom) + 0.20 * pulse))
         return (dy, sc, glow)
     }
 
@@ -2066,8 +2065,8 @@ private final class WordSyncedBlockNSView: NSView {
                     ch.charRoot.transform = xf
                     ch.glowLayer?.opacity = showGlow ? staticSample.glowAlpha : 0
                 } else {
-                    // Dense 30-sample/s GPU curve over C2-continuous quintic motion -> buttery 120 Hz silk.
-                    let sampleCount = min(72, max(28, Int((waveDur * 30).rounded())))
+                    // Bounded 40-sample/s GPU curve over C2-continuous quintic motion -> buttery 120 Hz silk.
+                    let sampleCount = min(240, max(36, Int((waveDur * 40).rounded())))
                     var wTimes: [NSNumber] = []
                     var dyVals: [CGFloat] = []
                     var scVals: [CGFloat] = []
@@ -2399,7 +2398,7 @@ private final class WordSyncedBlockNSView: NSView {
 
 /// Apple Music-style 3-dot instrumental interlude indicator (`• • •`) driven 100% on the GPU
 /// via CoreAnimation (`CAKeyframeAnimation` sequential color fill + synchronized 3-dot breathing pulse).
-private struct InstrumentalProgressDotsView: View {
+struct InstrumentalProgressDotsView: View {
     let song: LyricsPlaybackModel
     let interlude: InstrumentalInterlude
     let config: InstrumentalDotsConfig

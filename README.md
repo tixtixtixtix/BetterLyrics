@@ -16,7 +16,7 @@ A Droplet for [Droppy](https://getdroppy.app), built with [DroppyKit](https://ge
   - Snaps smoothly across a 3×3 screen grid (corners, edges, and center) plus the empty space beside the Dock (resize down to a compact strip; hold `⌘` while dragging to place freely anywhere).
   - Drag past the left or right screen edge to stash it into a sleek clickable/draggable chevron tab.
   - Toggle from anywhere with a configurable global keyboard shortcut.
-- **Trackpad browsing and tap-to-seek.** Scroll through lyrics freely with two-finger trackpad scrolling (clearing line blur while browsing and returning smoothly to live playback after 2.5 seconds), or click any synced line to jump straight to that timestamp in Apple Music or Spotify.
+- **Trackpad browsing and tap-to-seek.** Browse with two-finger scrolling, click a synced lyric, or drag the mini player’s timeline to jump to a timestamp. Seeking works with Apple Music and Spotify, and requires a Kaset or KasetPlus build that exposes seeking over Apple Events.
 - **Multi-provider word-sync waterfall.** Races **Unison**, **Better Lyrics API**, **Boidu**, and **LyricsPlus** in parallel for word-timed TTML lyrics with **LRCLIB** synced/plain fallback, showing per-track provider (and Unison submitter) attribution at the end of the lyrics.
 - **Low-CPU GPU rendering.** Pre-rasterizes lyric blocks once and animates word sweeps directly on CoreAnimation / WindowServer GPU layers with event-driven line transitions and zero idle CPU when hidden or stashed.
 
@@ -28,10 +28,12 @@ A Droplet for [Droppy](https://getdroppy.app), built with [DroppyKit](https://ge
 
 ## Settings
 
-- **Keep shelf open while playing.** Holds Droppy's shelf open while Better Lyrics is visible and music is actively playing.
-- **Float pop-out window on top.** Keeps the pop-out lyrics window above other application windows.
-- **Sources.** Choose whether Better Lyrics observes Apple Music, Spotify, Kaset, and KasetPlus.
-- **Credits.** Direct links to every lyrics provider's website and repository.
+- **Lyrics** controls shelf behaviour, font weight, backing vocals and held words. Glow ranges from 0% to 300%. Expand Instrumental dots to change their size, spacing and pulse.
+- **Pop-out** controls the floating lyrics window, its font size, pinning and shortcut.
+- **Mini player** controls the player size, expanded background, pinning, shortcut and playback buttons. Hold Option to use the alternate buttons.
+- **Sources** shows the active app and lyrics provider. Reload retries the current track. You can choose which apps to follow and open the providers’ websites and repositories.
+
+Preview plays a silent sample using the current song’s lyrics when available. The timing is illustrative and does not affect playback. If no lyrics are available, the sample uses “Amazing Grace”.
 
 ## Privacy
 

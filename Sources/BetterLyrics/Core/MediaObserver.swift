@@ -39,6 +39,8 @@ enum AppleEventsMediaBridge {
         let isPlaying: Bool?
         let isPaused: Bool?
         let isAd: Bool?
+        /// Opt in per track when the player implements `Kastseek` (direct object: seconds as a double).
+        let canSeek: Bool?
         let position: Double?
         let likeStatus: String?
         let shuffle: Bool?
@@ -70,6 +72,7 @@ enum AppleEventsMediaBridge {
     }
 
     private static let queue = DispatchQueue(label: "better-lyrics.media-apple-events", qos: .userInitiated)
+    private static let queueArtwork = DispatchQueue(label: "better-lyrics.queue-artwork", qos: .utility)
     private static let aeTimeout: TimeInterval = 1.2
     /// Track which sources have already had a chance to present macOS's one-time Automation consent prompt.
     nonisolated(unsafe) private static var promptedSources: Set<MediaSourceApp> = []
@@ -110,6 +113,7 @@ enum AppleEventsMediaBridge {
     private static let spotifyPrevID: OSType = fourCC("Prev")
     private static let kasetEventClass: OSType = fourCC("Kast")
     private static let kasetInfoEventID: OSType = fourCC("info")
+    private static let kasetSeekEventID: OSType = fourCC("seek")
     private static let kasetToggleEventID: OSType = fourCC("togg")
     private static let kasetNextEventID: OSType = fourCC("next")
     private static let kasetPrevEventID: OSType = fourCC("prev")
@@ -153,25 +157,30 @@ enum AppleEventsMediaBridge {
         }
     }
 
-    /// Sends a seek command (`set player position to seconds`) to a supported player off the main actor.
+    /// Sends a public Apple Event seek to a player that advertises support.
     /// Returns `nil` on success, or an OSStatus error code when the player rejects or fails the Apple Event.
-    static func seek(source: MediaSourceApp, pid: pid_t?, to seconds: Double) async -> Int32? {
-        guard source.supportsSeek, seconds.isFinite else { return -1 }
+    static func seek(source: MediaSourceApp, pid: pid_t, to seconds: Double) async -> Int32? {
+        guard seconds.isFinite else { return -1 }
         let clamped = max(0, seconds)
         return await withCheckedContinuation { continuation in
             queue.async {
-                let target = pid.map { NSAppleEventDescriptor(processIdentifier: $0) }
-                    ?? NSAppleEventDescriptor(bundleIdentifier: source.bundleIdentifier)
-                let specifier = propertySpecifier(code: propPlayerPosition, container: .null())
+                let target = NSAppleEventDescriptor(processIdentifier: pid)
+                let position = NSAppleEventDescriptor(double: clamped)
+                let isKaset = source == .kaset || source == .kasetPlus
                 let event = NSAppleEventDescriptor.appleEvent(
-                    withEventClass: AEEventClass(kAECoreSuite),
-                    eventID: AEEventID(kAESetData),
+                    withEventClass: isKaset ? kasetEventClass : AEEventClass(kAECoreSuite),
+                    eventID: isKaset ? kasetSeekEventID : AEEventID(kAESetData),
                     targetDescriptor: target,
                     returnID: AEReturnID(kAutoGenerateReturnID),
                     transactionID: AETransactionID(kAnyTransactionID)
                 )
-                event.setParam(specifier, forKeyword: AEKeyword(keyDirectObject))
-                event.setParam(NSAppleEventDescriptor(double: clamped), forKeyword: AEKeyword(keyAEData))
+                if isKaset {
+                    event.setParam(position, forKeyword: AEKeyword(keyDirectObject))
+                } else {
+                    let specifier = propertySpecifier(code: propPlayerPosition, container: .null())
+                    event.setParam(specifier, forKeyword: AEKeyword(keyDirectObject))
+                    event.setParam(position, forKeyword: AEKeyword(keyAEData))
+                }
                 do {
                     let reply = try event.sendEvent(options: [.waitForReply, .neverInteract], timeout: aeTimeout)
                     if let errDesc = reply.forKeyword(AEKeyword(keyErrorNumber)), errDesc.int32Value != 0 {
@@ -389,6 +398,32 @@ enum AppleEventsMediaBridge {
         }
     }
 
+    /// Read artwork only for mounted rows, without blocking transport commands.
+    static func fetchMusicQueueThumbnail(pid: pid_t, item: QueueTrackItem) async -> NSImage? {
+        let key = "music-queue:\(pid):\(item.id):\(item.artist)"
+        if let hit = TrackMediaExtras.cachedQueueThumbnail(key: key) { return hit }
+        return await withCheckedContinuation { continuation in
+            queueArtwork.async {
+                if let hit = TrackMediaExtras.cachedQueueThumbnail(key: key) {
+                    continuation.resume(returning: hit)
+                    return
+                }
+                let target = NSAppleEventDescriptor(processIdentifier: pid)
+                let playlist = propertySpecifier(code: propCurrentPlaylist, container: .null())
+                let track = indexSpecifier(elementClass: classTrack, index: Int32(item.queueIndex), container: playlist)
+                let artwork = indexSpecifier(elementClass: classArtwork, index: 1, container: track)
+                guard let name = try? getProperty(propName, of: track, target: target, timeout: 0.6).stringValue,
+                      name.trimmingCharacters(in: .whitespacesAndNewlines) == item.title,
+                      let data = try? getProperty(propArtworkRawData, of: artwork, target: target, timeout: 0.6).data,
+                      !data.isEmpty else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                continuation.resume(returning: TrackMediaExtras.decodeQueueThumbnail(data, key: key))
+            }
+        }
+    }
+
     /// Fetches the active player's upcoming queue off the main actor (called on demand when Mini Player is open).
     static func fetchUpNextQueue(source: MediaSourceApp, pid: pid_t?) async -> [QueueTrackItem] {
         guard source.supportsQueue, let pid else { return [] }
@@ -526,7 +561,7 @@ enum AppleEventsMediaBridge {
             let title = (item.title ?? item.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !title.isEmpty else { return nil }
             let artist = (item.artist ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let rawArt = item.thumbnailURL ?? item.artworkURL
+            let rawArt = [item.artworkURL, item.thumbnailURL].compactMap { $0 }.first { !$0.isEmpty }
             let artURL = rawArt
                 .flatMap { URL(string: $0) }
                 .map { TrackMediaExtras.upgradeArtworkURL($0, targetDimension: 240) }
@@ -652,7 +687,7 @@ enum AppleEventsMediaBridge {
                 isPlaying: isPlaying,
                 playbackRate: isPlaying ? 1.0 : 0.0,
                 videoID: videoID,
-                canSeek: false,
+                canSeek: payload.canSeek == true && duration > 0,
                 artworkURLString: artURL,
                 isLiked: liked,
                 isShuffling: shuffling,
@@ -806,7 +841,8 @@ enum AppleEventsMediaBridge {
         _ code: OSType,
         of container: NSAppleEventDescriptor,
         target: NSAppleEventDescriptor,
-        allowPrompt: Bool = false
+        allowPrompt: Bool = false,
+        timeout: TimeInterval = aeTimeout
     ) throws -> NSAppleEventDescriptor {
         let event = NSAppleEventDescriptor.appleEvent(
             withEventClass: AEEventClass(kAECoreSuite),
@@ -817,7 +853,7 @@ enum AppleEventsMediaBridge {
         )
         event.setParam(propertySpecifier(code: code, container: container), forKeyword: AEKeyword(keyDirectObject))
         let options: NSAppleEventDescriptor.SendOptions = allowPrompt ? [.waitForReply] : [.waitForReply, .neverInteract]
-        let reply = try event.sendEvent(options: options, timeout: allowPrompt ? 8.0 : aeTimeout)
+        let reply = try event.sendEvent(options: options, timeout: allowPrompt ? 8.0 : timeout)
         if let errDesc = reply.forKeyword(AEKeyword(keyErrorNumber)), errDesc.int32Value != 0 {
             throw NSError(domain: NSOSStatusErrorDomain, code: Int(errDesc.int32Value))
         }
@@ -864,6 +900,8 @@ public final class LyricsController {
     private var isShelfWidgetMounted = false
     private var shelfObserver: AnyCancellable?
     private var distributedObservers: [NSObjectProtocol] = []
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var hasRunningPollingOnlyPlayer = false
 
     private var pollTimer: Timer?
     private var currentPollInterval: TimeInterval = 0
@@ -873,12 +911,10 @@ public final class LyricsController {
     private var queueTask: Task<Void, Never>?
     private var loseSongWorkItem: DispatchWorkItem?
     private var recheckWorkItem: DispatchWorkItem?
-    private var autoMixWorkItem: DispatchWorkItem?
-    private var autoMixHeadUntil: Date?
-    private var lastManualSkipDate: Date?
-    private var lastKnownDuration: Double = 0
-    private var lastKnownPosition: Double = 0
-    private var lastKnownSource: MediaSourceApp?
+    private var transitionIconTask: Task<Void, Never>?
+    private var transitionIconWake: Date?
+    private var transitionHandoffUntil: Date?
+    private var lastManualTrackChange: Date?
 
     /// True while a surface that needs album artwork & metadata (e.g. Mini Player) is active.
     private var artworkConsumerTokens: Set<UUID> = []
@@ -944,6 +980,17 @@ public final class LyricsController {
             }
         }
         distributedObservers = [musicObs, spotifyObs]
+        let workspace = NSWorkspace.shared.notificationCenter
+        workspaceObservers = [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification].map { name in
+            workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                      let bundleID = app.bundleIdentifier else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, let source = self.enabledSources().first(where: { $0.bundleIdentifiers.contains(bundleID) }) else { return }
+                    self.handleExternalMediaNotification(source: source)
+                }
+            }
+        }
         updatePollingAndShelfHold()
     }
 
@@ -956,6 +1003,9 @@ public final class LyricsController {
             dnc.removeObserver(obs)
         }
         distributedObservers.removeAll()
+        for observer in workspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+        workspaceObservers.removeAll()
+        hasRunningPollingOnlyPlayer = false
 
         pollTimer?.invalidate()
         pollTimer = nil
@@ -972,9 +1022,8 @@ public final class LyricsController {
         loseSongWorkItem = nil
         recheckWorkItem?.cancel()
         recheckWorkItem = nil
-        autoMixWorkItem?.cancel()
-        autoMixWorkItem = nil
-        autoMixHeadUntil = nil
+        clearTransitionIcon()
+        lastManualTrackChange = nil
         visibleTokens.removeAll()
         backgroundWatchTokens.removeAll()
         artworkConsumerTokens.removeAll()
@@ -1017,6 +1066,7 @@ public final class LyricsController {
             artworkConsumerTokens.insert(token)
             if !hadArtworkConsumers && song.hasTrack {
                 syncArtworkAndExtrasForCurrentSong(artworkURLString: lastArtworkURLString, force: song.artworkImage == nil)
+                updateTransitionIcon()
             }
         }
         if song.hasTrack && song.lyrics == .idle {
@@ -1034,6 +1084,7 @@ public final class LyricsController {
     func unregisterVisibleSurface(_ token: UUID, isShelfWidget: Bool) {
         visibleTokens.remove(token)
         artworkConsumerTokens.remove(token)
+        if artworkConsumerTokens.isEmpty { clearTransitionIcon() }
         if isShelfWidget { isShelfWidgetMounted = false }
         updatePollingAndShelfHold()
     }
@@ -1076,10 +1127,9 @@ public final class LyricsController {
 
         let desiredInterval: TimeInterval
         if !hasVisibleSurface {
-            // Lightweight background watch (e.g. collapsed Mini Player waiting for music to start).
-            // Apple Music & Spotify also push instant DistributedNotifications; this calm 3s tick
-            // covers Kaset/KasetPlus and performs zero Apple Events when no music app is running.
-            desiredInterval = 3.0
+            // Launch and playback notifications wake us promptly. Keep the quicker fallback
+            // only while a player without playback notifications is actually running.
+            desiredInterval = hasRunningPollingOnlyPlayer ? 3.0 : 8.0
         } else if song.hasTrack && song.isPlaying {
             if song.sourceApp?.sendsDistributedNotifications == false {
                 // Kaset updates its internal `player.progress` every ~250ms and pushes no notifications;
@@ -1097,10 +1147,8 @@ public final class LyricsController {
         if pollTimer == nil || abs(currentPollInterval - desiredInterval) > 0.05 {
             pollTimer?.invalidate()
             currentPollInterval = desiredInterval
-            let timer = Timer.scheduledTimer(withTimeInterval: desiredInterval, repeats: true) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.refreshNow()
-                }
+            let timer = Timer(timeInterval: desiredInterval, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refreshNow() }
             }
             timer.tolerance = desiredInterval * 0.2
             RunLoop.main.add(timer, forMode: .common)
@@ -1111,7 +1159,9 @@ public final class LyricsController {
     // MARK: - User Actions
 
     public func seek(to position: Double) {
-        guard song.hasTrack, song.canSeek, let source = song.sourceApp, source.supportsSeek else { return }
+        guard song.hasTrack, song.canSeek, position.isFinite, let source = song.sourceApp,
+              let pid = Self.runningPID(for: source) else { return }
+        clearTransitionIcon()
         let clamped = song.length > 0 ? min(max(0, position), song.length) : max(0, position)
         clockGeneration &+= 1
         hasClockLock = false
@@ -1119,12 +1169,9 @@ public final class LyricsController {
         lastQuantizedSecond = nil
         song.move(to: clamped, notify: true)
         asked = .now
-        autoMixHeadUntil = nil
-        updateAutoMixState()
 
-        let targetPID = Self.runningPID(for: source)
         Task { [weak self] in
-            if let errCode = await AppleEventsMediaBridge.seek(source: source, pid: targetPID, to: clamped) {
+            if let errCode = await AppleEventsMediaBridge.seek(source: source, pid: pid, to: clamped) {
                 await MainActor.run {
                     self?.host?.log.notice("Seek failed for \(source.displayName) (OSStatus \(errCode))")
                 }
@@ -1162,9 +1209,9 @@ public final class LyricsController {
         clockGeneration &+= 1
         optimisticPlayState = (targetPlaying, Date.now.addingTimeInterval(1.5))
         hasClockLock = false
+        if !targetPlaying { clearTransitionIcon() }
         song.isPlaying = targetPlaying
         song.move(to: nowPos, notify: true)
-        updateAutoMixState()
         onDiscreteStateChange?()
 
         let pid = Self.runningPID(for: source)
@@ -1177,9 +1224,7 @@ public final class LyricsController {
 
     public func nextTrack() {
         guard song.hasTrack, let source = song.sourceApp else { return }
-        lastManualSkipDate = .now
-        autoMixHeadUntil = nil
-        if song.isAutoMixing { song.isAutoMixing = false }
+        noteManualTrackChange()
         hasClockLock = false
         let pid = Self.runningPID(for: source)
         Task { [weak self] in
@@ -1190,9 +1235,7 @@ public final class LyricsController {
 
     public func previousTrack() {
         guard song.hasTrack, let source = song.sourceApp else { return }
-        lastManualSkipDate = .now
-        autoMixHeadUntil = nil
-        if song.isAutoMixing { song.isAutoMixing = false }
+        noteManualTrackChange()
         hasClockLock = false
         let pid = Self.runningPID(for: source)
         Task { [weak self] in
@@ -1270,19 +1313,27 @@ public final class LyricsController {
         queueTask?.cancel()
         song.isLoadingQueue = true
         let pid = Self.runningPID(for: source)
-        let trackTitle = song.title
+        let track = (song.title, song.artist, song.album, song.videoID)
         queueTask = Task { [weak self] in
             let items = await AppleEventsMediaBridge.fetchUpNextQueue(source: source, pid: pid)
-            await MainActor.run {
-                guard let self, !Task.isCancelled, self.song.title == trackTitle else { return }
-                self.song.upNextQueue = items
-                self.song.isLoadingQueue = false
-            }
+            guard let self, !Task.isCancelled else { return }
+            self.song.isLoadingQueue = false
+            let current = (self.song.title, self.song.artist, self.song.album, self.song.videoID)
+            guard self.song.hasTrack, self.song.sourceApp == source, current == track else { return }
+            if self.song.upNextQueue != items { self.song.upNextQueue = items }
         }
     }
 
+    func loadQueueThumbnail(_ item: QueueTrackItem) async -> NSImage? {
+        if let url = item.artworkURL { return await TrackMediaExtras.loadQueueThumbnail(from: url) }
+        guard !Task.isCancelled, song.sourceApp == .music, song.upNextQueue.contains(item),
+              let pid = Self.runningPID(for: .music) else { return nil }
+        return await AppleEventsMediaBridge.fetchMusicQueueThumbnail(pid: pid, item: item)
+    }
+
     public func playQueueItem(_ item: QueueTrackItem) {
-        guard let source = song.sourceApp, source.supportsQueue else { return }
+        guard let source = song.sourceApp, source.supportsQueue, song.upNextQueue.contains(item) else { return }
+        noteManualTrackChange()
         let pid = Self.runningPID(for: source)
         Task { [weak self] in
             await AppleEventsMediaBridge.playQueueItem(source: source, pid: pid, index: item.queueIndex)
@@ -1291,7 +1342,7 @@ public final class LyricsController {
     }
 
     public func removeFromQueue(_ item: QueueTrackItem) {
-        guard let source = song.sourceApp, let vid = item.videoID else { return }
+        guard let source = song.sourceApp, let vid = item.videoID, song.upNextQueue.contains(item) else { return }
         song.upNextQueue.removeAll { $0.id == item.id }
         let pid = Self.runningPID(for: source)
         Task { [weak self] in
@@ -1333,6 +1384,11 @@ public final class LyricsController {
             if let pid = Self.runningPID(for: source) {
                 runningPIDs[source] = pid
             }
+        }
+        let pollingOnlyPlayerIsRunning = runningPIDs.keys.contains { !$0.sendsDistributedNotifications }
+        if hasRunningPollingOnlyPlayer != pollingOnlyPlayerIsRunning {
+            hasRunningPollingOnlyPlayer = pollingOnlyPlayerIsRunning
+            updatePollingAndShelfHold()
         }
         let cachedTrack: AppleEventsMediaBridge.CachedTrackMetadata? = (song.hasTrack && !song.title.isEmpty)
             ? song.sourceApp.map {
@@ -1438,6 +1494,75 @@ public final class LyricsController {
         return snapshots.first
     }
 
+    private func noteManualTrackChange() {
+        lastManualTrackChange = .now
+        clearTransitionIcon()
+    }
+
+    private func clearTransitionIcon() {
+        transitionIconTask?.cancel()
+        transitionIconTask = nil
+        transitionIconWake = nil
+        transitionHandoffUntil = nil
+        if song.isAutoMixing { song.isAutoMixing = false }
+    }
+
+    /// Music doesn't report its mix state. Use its playback clock for the outgoing cue,
+    /// and carry the cue across a likely automatic handoff without restarting the animation.
+    private func handleTrackHandoff(to next: MediaSnapshot) {
+        let now = Date.now
+        if !artworkConsumerTokens.isEmpty, song.hasTrack, song.isPlaying, next.isPlaying,
+           song.sourceApp == .music, next.source == .music,
+           song.length >= 25, song.length - song.position(at: now) <= 18,
+           (0...20).contains(next.elapsed),
+           lastManualTrackChange.map({ now.timeIntervalSince($0) >= 3 }) ?? true {
+            transitionHandoffUntil = now.addingTimeInterval(4)
+        } else {
+            clearTransitionIcon()
+        }
+    }
+
+    private func updateTransitionIcon() {
+        guard !artworkConsumerTokens.isEmpty, song.hasTrack, song.isPlaying, song.sourceApp == .music else {
+            clearTransitionIcon()
+            return
+        }
+
+        let now = Date.now
+        let remaining = song.length - song.position(at: now)
+        let rate = max(0.25, song.playbackRate)
+        let showIcon: Bool
+        let wake: Date
+        if let handoff = transitionHandoffUntil, handoff > now {
+            showIcon = true
+            wake = handoff
+        } else if song.length >= 25, remaining > 0 {
+            transitionHandoffUntil = nil
+            let tailStart = now.addingTimeInterval((remaining - 10) / rate)
+            let manualCooldown = lastManualTrackChange?.addingTimeInterval(3) ?? .distantPast
+            let start = max(tailStart, manualCooldown)
+            showIcon = start <= now
+            wake = showIcon ? now.addingTimeInterval(remaining / rate) : start
+        } else {
+            clearTransitionIcon()
+            return
+        }
+
+        if song.isAutoMixing != showIcon { song.isAutoMixing = showIcon }
+        // Reuse the one-shot wake when clock reconciliation only nudges it slightly.
+        if let scheduled = transitionIconWake, scheduled > now, abs(scheduled.timeIntervalSince(wake)) < 0.10 { return }
+        transitionIconTask?.cancel()
+        transitionIconWake = wake
+        transitionIconTask = Task { [weak self] in
+            let delay = max(0.02, wake.timeIntervalSinceNow)
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            guard !Task.isCancelled, let self else { return }
+            self.transitionIconTask = nil
+            self.transitionIconWake = nil
+            self.updateTransitionIcon()
+        }
+    }
+
     private func applySnapshot(_ snap: MediaSnapshot) {
         loseSongWorkItem?.cancel()
         loseSongWorkItem = nil
@@ -1452,6 +1577,7 @@ public final class LyricsController {
         let prevSource = song.sourceApp
         let prevHasTrack = song.hasTrack
 
+        if isNew { handleTrackHandoff(to: snap) }
         if !song.hasTrack { song.hasTrack = true }
         if song.title != snap.title { song.title = snap.title }
         if song.artist != snap.artist { song.artist = snap.artist }
@@ -1505,16 +1631,6 @@ public final class LyricsController {
         asked = nil
 
         if isNew {
-            let wasNearEnd = (lastKnownSource == .music)
-                && (snap.source == .music)
-                && lastKnownDuration >= 25.0
-                && (lastKnownDuration - lastKnownPosition) <= 14.0
-            let wasManualSkip = lastManualSkipDate.map { Date.now.timeIntervalSince($0) < 2.0 } ?? false
-            if wasNearEnd && !wasManualSkip && snap.isPlaying && Self.isAppleMusicAutoMixEnabled() {
-                autoMixHeadUntil = Date.now.addingTimeInterval(5.0)
-            } else {
-                autoMixHeadUntil = nil
-            }
             clockGeneration &+= 1
             optimisticPlayState = nil
             optimisticLikeState = nil
@@ -1567,10 +1683,7 @@ public final class LyricsController {
         if song.playbackRate != effectiveRate { song.playbackRate = effectiveRate }
 
         reconcileClock(snapshot: effectiveSnap, isNew: isNew)
-        lastKnownSource = effectiveSnap.source
-        lastKnownDuration = effectiveSnap.duration
-        lastKnownPosition = song.position(at: .now)
-        updateAutoMixState()
+        updateTransitionIcon()
 
         if isNew {
             lastArtworkURLString = snap.artworkURLString
@@ -1898,10 +2011,7 @@ public final class LyricsController {
             self.song.canSeek = false
             self.song.isExplicit = false
             self.song.isLiked = false
-            self.song.isAutoMixing = false
-            self.autoMixWorkItem?.cancel()
-            self.autoMixWorkItem = nil
-            self.autoMixHeadUntil = nil
+            self.clearTransitionIcon()
             self.song.artworkImage = nil
             self.song.artworkBlurredImage = nil
             self.song.artworkVideoURL = nil
@@ -1919,69 +2029,6 @@ public final class LyricsController {
         }
         loseSongWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.7, execute: work)
-    }
-
-    private static func isAppleMusicAutoMixEnabled() -> Bool {
-        let enabled = (CFPreferencesCopyAppValue("TransitionsEnabled" as CFString, "com.apple.Music" as CFString) as? NSNumber)?.boolValue ?? false
-        let style = (CFPreferencesCopyAppValue("TransitionStyle" as CFString, "com.apple.Music" as CFString) as? NSNumber)?.intValue ?? 0
-        return enabled && style == 1
-    }
-
-    /// Event-driven zero-polling Apple Music AutoMix scheduler: flips `song.isAutoMixing` on during
-    /// outgoing mix tails (final 10 s) and automatic incoming track blends (first 5 s) whenever
-    /// Apple Music's Song Transitions preference is set to AutoMix.
-    private func updateAutoMixState() {
-        autoMixWorkItem?.cancel()
-        autoMixWorkItem = nil
-
-        guard song.hasTrack,
-              song.isPlaying,
-              song.sourceApp == .music,
-              Self.isAppleMusicAutoMixEnabled() else {
-            autoMixHeadUntil = nil
-            if song.isAutoMixing { song.isAutoMixing = false }
-            return
-        }
-
-        let now = Date.now
-        let pos = song.position(at: now)
-        let dur = song.length
-        let rate = max(0.25, song.playbackRate)
-
-        if let headUntil = autoMixHeadUntil {
-            if now < headUntil {
-                if !song.isAutoMixing { song.isAutoMixing = true }
-                scheduleAutoMixWake(after: max(0.05, headUntil.timeIntervalSince(now) + 0.02))
-                return
-            } else {
-                autoMixHeadUntil = nil
-            }
-        }
-
-        let tailLead: Double = 10.0
-        if dur >= 25.0 {
-            let remaining = dur - pos
-            if remaining <= tailLead && remaining > 0.05 {
-                if !song.isAutoMixing { song.isAutoMixing = true }
-                return
-            } else if remaining > tailLead {
-                if song.isAutoMixing { song.isAutoMixing = false }
-                let delay = min(300.0, max(0.1, (remaining - tailLead) / rate))
-                scheduleAutoMixWake(after: delay)
-                return
-            }
-        }
-
-        if song.isAutoMixing { song.isAutoMixing = false }
-    }
-
-    private func scheduleAutoMixWake(after delay: TimeInterval) {
-        autoMixWorkItem?.cancel()
-        let item = DispatchWorkItem { [weak self] in
-            self?.updateAutoMixState()
-        }
-        autoMixWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
     }
 
     private func scheduleRecheck(after delay: TimeInterval = 0.7) {

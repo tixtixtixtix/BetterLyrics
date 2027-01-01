@@ -52,13 +52,11 @@ enum MiniPlayerMotion {
 // MARK: - Apple-Native 6-Bar Live Audio Spectrum Waveform (Real System Audio Tap + Resting Dots)
 
 /// Apple-native 6-bar live audio equalizer backed by real-time CoreAudio system audio FFT
-/// (`LiveAudioSpectrumTap`). Collapses cleanly into 6 circular dots whenever audio is paused
-/// or silent, and stops both the CoreAudio tap and DisplayLink immediately (0% idle CPU).
+/// (`LiveAudioSpectrumTap`). Bars settle to dots when audio is paused or silent.
 struct LiveWaveformView: NSViewRepresentable {
     let isPlaying: Bool
     let isActive: Bool
-    let leadingColor: Color
-    let trailingColor: Color
+    let ink: Color
     let barCount: Int
     let barWidth: CGFloat
     let barSpacing: CGFloat
@@ -67,8 +65,7 @@ struct LiveWaveformView: NSViewRepresentable {
     init(
         isPlaying: Bool,
         isActive: Bool,
-        leadingColor: Color,
-        trailingColor: Color? = nil,
+        ink: Color,
         barCount: Int = 6,
         barWidth: CGFloat = 2.0,
         barSpacing: CGFloat = 1.65,
@@ -76,8 +73,7 @@ struct LiveWaveformView: NSViewRepresentable {
     ) {
         self.isPlaying = isPlaying
         self.isActive = isActive
-        self.leadingColor = leadingColor
-        self.trailingColor = trailingColor ?? leadingColor
+        self.ink = ink
         self.barCount = barCount
         self.barWidth = barWidth
         self.barSpacing = barSpacing
@@ -91,21 +87,13 @@ struct LiveWaveformView: NSViewRepresentable {
             barSpacing: barSpacing,
             maxHeight: maxHeight
         )
-        view.update(
-            shouldAnimate: isPlaying && isActive && !LyricsMotion.isReduced,
-            leading: NSColor(leadingColor),
-            trailing: NSColor(trailingColor)
-        )
+        view.update(shouldAnimate: isPlaying && isActive && !LyricsMotion.isReduced, ink: NSColor(ink))
         return view
     }
 
     func updateNSView(_ nsView: LiveWaveformNSView, context: Context) {
         nsView.updateGeometry(barWidth: barWidth, barSpacing: barSpacing, maxHeight: maxHeight)
-        nsView.update(
-            shouldAnimate: isPlaying && isActive && !LyricsMotion.isReduced,
-            leading: NSColor(leadingColor),
-            trailing: NSColor(trailingColor)
-        )
+        nsView.update(shouldAnimate: isPlaying && isActive && !LyricsMotion.isReduced, ink: NSColor(ink))
     }
 
     static func dismantleNSView(_ nsView: LiveWaveformNSView, coordinator: ()) {
@@ -114,8 +102,6 @@ struct LiveWaveformView: NSViewRepresentable {
 }
 
 final class LiveWaveformNSView: NSView {
-    private let gradientLayer = CAGradientLayer()
-    private let maskContainer = CALayer()
     private var barLayers: [CALayer] = []
     private let barCount: Int
     private var barWidth: CGFloat
@@ -126,12 +112,10 @@ final class LiveWaveformNSView: NSView {
     private var isRetainingTap = false
     private var shouldAnimate = false
     private var displayLink: CADisplayLink?
-    private var fallbackTimer: Timer?
+    private var isWaitingForAudio = false
     private var lastFrameTime: CFTimeInterval = 0
     private var smoothedLevels: [CGFloat]
-    private var barVelocities: [CGFloat]
-    private var currentLeadingCG: CGColor?
-    private var currentTrailingCG: CGColor?
+    private var currentInk: CGColor?
 
     init(barCount: Int, barWidth: CGFloat, barSpacing: CGFloat, maxHeight: CGFloat) {
         self.barCount = max(3, barCount)
@@ -139,23 +123,14 @@ final class LiveWaveformNSView: NSView {
         self.barSpacing = barSpacing
         self.maxHeight = maxHeight
         self.smoothedLevels = [CGFloat](repeating: 0, count: max(3, barCount))
-        self.barVelocities = [CGFloat](repeating: 0, count: max(3, barCount))
         super.init(frame: .zero)
         wantsLayer = true
         layer?.masksToBounds = false
 
-        gradientLayer.startPoint = CGPoint(x: 0.0, y: 0.5)
-        gradientLayer.endPoint = CGPoint(x: 1.0, y: 0.5)
-        gradientLayer.mask = maskContainer
-        layer?.addSublayer(gradientLayer)
-
-        let opaqueWhite = CGColor(red: 1, green: 1, blue: 1, alpha: 1)
         for _ in 0..<self.barCount {
             let bar = CALayer()
-            bar.anchorPoint = CGPoint(x: 0.5, y: 0.5)
-            bar.backgroundColor = opaqueWhite
             bar.allowsEdgeAntialiasing = true
-            maskContainer.addSublayer(bar)
+            layer?.addSublayer(bar)
             barLayers.append(bar)
         }
     }
@@ -170,11 +145,7 @@ final class LiveWaveformNSView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window != nil && (shouldAnimate || hasNonZeroBar()) {
-            startFrameLoop()
-        } else if window == nil {
-            stopFrameLoop()
-        }
+        syncPlaybackWork()
     }
 
     override func layout() {
@@ -191,39 +162,36 @@ final class LiveWaveformNSView: NSView {
         layoutBars()
     }
 
-    func update(shouldAnimate: Bool, leading: NSColor, trailing: NSColor) {
-        let lCG = leading.usingColorSpace(.sRGB)?.cgColor ?? leading.cgColor
-        let tCG = trailing.usingColorSpace(.sRGB)?.cgColor ?? trailing.cgColor
-        if currentLeadingCG != lCG || currentTrailingCG != tCG {
-            currentLeadingCG = lCG
-            currentTrailingCG = tCG
+    func update(shouldAnimate: Bool, ink: NSColor) {
+        let color = ink.usingColorSpace(.sRGB)?.cgColor ?? ink.cgColor
+        if currentInk != color {
+            currentInk = color
             CATransaction.begin()
             CATransaction.setAnimationDuration(0.24)
-            gradientLayer.colors = [lCG, tCG]
+            for bar in barLayers { bar.backgroundColor = color }
             CATransaction.commit()
         }
 
-        if shouldAnimate != self.shouldAnimate {
+        if self.shouldAnimate != shouldAnimate {
             self.shouldAnimate = shouldAnimate
-            if shouldAnimate {
-                if !isRetainingTap {
-                    isRetainingTap = true
-                    LiveAudioSpectrumTap.shared.retain(token: tapToken)
-                }
-                startFrameLoop()
+            syncPlaybackWork()
+        }
+    }
+
+    private func syncPlaybackWork() {
+        let needsTap = window != nil && shouldAnimate
+        if needsTap != isRetainingTap {
+            isRetainingTap = needsTap
+            if needsTap {
+                LiveAudioSpectrumTap.shared.retain(token: tapToken)
             } else {
-                if isRetainingTap {
-                    isRetainingTap = false
-                    LiveAudioSpectrumTap.shared.release(token: tapToken)
-                }
-                // Keep DisplayLink running briefly until bars decay smoothly back into circular dots.
-                if hasNonZeroBar() {
-                    startFrameLoop()
-                } else {
-                    stopFrameLoop()
-                    layoutBars()
-                }
+                LiveAudioSpectrumTap.shared.release(token: tapToken)
             }
+        }
+        if window != nil && (needsTap || hasNonZeroBar()) {
+            startFrameLoop()
+        } else {
+            stopFrameLoop()
         }
     }
 
@@ -236,42 +204,30 @@ final class LiveWaveformNSView: NSView {
         stopFrameLoop()
         for i in 0..<smoothedLevels.count {
             smoothedLevels[i] = 0
-            barVelocities[i] = 0
         }
         layoutBars()
     }
 
     private func hasNonZeroBar() -> Bool {
         for i in 0..<barCount {
-            if smoothedLevels[i] > 0.004 || abs(barVelocities[i]) > 0.01 { return true }
+            if smoothedLevels[i] > 0 { return true }
         }
         return false
     }
 
     private func startFrameLoop() {
-        guard displayLink == nil && fallbackTimer == nil else { return }
+        guard displayLink == nil, let window else { return }
         lastFrameTime = CACurrentMediaTime()
-        if let win = window {
-            let link = win.displayLink(target: self, selector: #selector(handleTick))
-            link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
-            link.add(to: .main, forMode: .common)
-            displayLink = link
-        } else {
-            let timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.stepFrame()
-                }
-            }
-            RunLoop.main.add(timer, forMode: .common)
-            fallbackTimer = timer
-        }
+        isWaitingForAudio = false
+        let link = window.displayLink(target: self, selector: #selector(handleTick))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+        link.add(to: .main, forMode: .common)
+        displayLink = link
     }
 
     private func stopFrameLoop() {
         displayLink?.invalidate()
         displayLink = nil
-        fallbackTimer?.invalidate()
-        fallbackTimer = nil
     }
 
     @objc private func handleTick() {
@@ -283,86 +239,68 @@ final class LiveWaveformNSView: NSView {
         let dt = min(1.0 / 20.0, max(1.0 / 120.0, now - lastFrameTime))
         lastFrameTime = now
 
-        let targets: [CGFloat]
-        if shouldAnimate {
-            let snap = LiveAudioSpectrumTap.shared.snapshot()
-            if snap.isLiveAvailable {
-                targets = (0..<barCount).map { idx in
-                    let srcIdx = min(snap.levels.count - 1, (idx * snap.levels.count) / max(1, barCount))
-                    return CGFloat(snap.levels[srcIdx])
-                }
-            } else {
-                // Organic multi-frequency fallback ONLY if CoreAudio tap failed to open.
-                targets = (0..<barCount).map { idx in
-                    let phase = now * (3.2 + Double(idx) * 0.55) + Double(idx) * 1.15
-                    let secondary = now * (5.1 - Double(idx) * 0.35) + Double(idx) * 2.1
-                    let raw = 0.5 + 0.32 * sin(phase) + 0.18 * sin(secondary)
-                    return CGFloat(max(0.08, min(0.88, raw)))
-                }
-            }
-        } else {
-            targets = [CGFloat](repeating: 0, count: barCount)
-        }
-
-        // Fluid critically-damped 2nd-order spring physics per bar: brisk musical attack on beats
-        // and silky liquid-mercury decay back toward rest (collapsing into 6 crisp circular dots).
-        var anyActive = false
-
-        for i in 0..<barCount {
-            let target = targets[i]
-            let cur = smoothedLevels[i]
-            var vel = barVelocities[i]
-
-            let rising = target > cur
-            let stiffness: CGFloat = rising ? 460.0 : 165.0
-            let damping: CGFloat = rising ? 34.0 : 23.0
-
-            let force = (target - cur) * stiffness - vel * damping
-            vel += force * CGFloat(dt)
-            var next = cur + vel * CGFloat(dt)
-            if next < 0 {
-                next = 0
-                if vel < 0 { vel = 0 }
-            } else if next > 1 {
-                next = 1
-                if vel > 0 { vel = 0 }
-            }
-            if target == 0 && next < 0.003 && abs(vel) < 0.02 {
-                next = 0
-                vel = 0
-            }
-            smoothedLevels[i] = next
-            barVelocities[i] = vel
-            if next > 0.003 || abs(vel) > 0.015 { anyActive = true }
-        }
-
-        layoutBars()
-
-        if !shouldAnimate && !anyActive {
+        let measured = shouldAnimate ? LiveAudioSpectrumTap.shared.snapshot() : .zero
+        let isResting = measured == .zero && !hasNonZeroBar()
+        if isResting && !shouldAnimate {
             stopFrameLoop()
+            return
         }
+        if isWaitingForAudio != isResting {
+            isWaitingForAudio = isResting
+            // Stationary dots don't need a full-rate display link. Resume 60 Hz on the
+            // first measured band without changing the attack or peak heights.
+            let rate: Float = isResting ? 30 : 60
+            displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: rate, preferred: rate)
+        }
+        if isResting { return }
+        let attack = CGFloat(1 - exp(-dt / 0.018))
+        let release = CGFloat(1 - exp(-dt / 0.085))
+        var changed = false
+        for i in 0..<barCount {
+            let band = i * LiveAudioSpectrumTap.bandCount / barCount
+            let target = CGFloat(measured[band])
+            let current = smoothedLevels[i]
+            let next = current + (target - current) * (target > current ? attack : release)
+            let level = target == 0 && next < 0.004 ? 0 : next
+            if level != current {
+                smoothedLevels[i] = level
+                changed = true
+            }
+        }
+        if changed { updateBarHeights() }
+        if !shouldAnimate && !hasNonZeroBar() { stopFrameLoop() }
     }
 
     private func layoutBars() {
         let totalW = CGFloat(barCount) * barWidth + CGFloat(max(0, barCount - 1)) * barSpacing
         let startX = (bounds.width - totalW) * 0.5 + barWidth * 0.5
         let midY = bounds.height * 0.5
-        let dotH = barWidth
-        let travel = max(0, maxHeight - dotH)
-
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        gradientLayer.frame = bounds
-        maskContainer.frame = bounds
         for (idx, bar) in barLayers.enumerated() {
             let x = startX + CGFloat(idx) * (barWidth + barSpacing)
-            let level = idx < smoothedLevels.count ? smoothedLevels[idx] : 0
-            let h = dotH + level * travel
             bar.position = CGPoint(x: x, y: midY)
-            bar.bounds = CGRect(x: 0, y: 0, width: barWidth, height: h)
             bar.cornerRadius = barWidth * 0.5
         }
+        setBarHeightBounds()
         CATransaction.commit()
+    }
+
+    private func updateBarHeights() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        setBarHeightBounds()
+        CATransaction.commit()
+    }
+
+    private func setBarHeightBounds() {
+        let travel = max(0, maxHeight - barWidth)
+        for (idx, bar) in barLayers.enumerated() {
+            let height = barWidth + smoothedLevels[idx] * travel
+            if bar.bounds.width != barWidth || bar.bounds.height != height {
+                bar.bounds = CGRect(x: 0, y: 0, width: barWidth, height: height)
+            }
+        }
     }
 }
 
@@ -428,7 +366,9 @@ final class AnimatedArtworkVideoNSView: NSView {
     func update(url: URL, shouldPlay: Bool) {
         let effectivePlay = shouldPlay && !LyricsMotion.isReduced
         if currentURL != url {
-            loadVideo(url: url, playImmediately: effectivePlay)
+            teardown()
+            // Don't allocate a decoder and buffers for a cover that hasn't started playing.
+            if effectivePlay { loadVideo(url: url) }
         } else if isPlayingDesired != effectivePlay {
             isPlayingDesired = effectivePlay
             applyPlaybackState()
@@ -459,10 +399,9 @@ final class AnimatedArtworkVideoNSView: NSView {
         CATransaction.commit()
     }
 
-    private func loadVideo(url: URL, playImmediately: Bool) {
-        teardown()
+    private func loadVideo(url: URL) {
         currentURL = url
-        isPlayingDesired = playImmediately
+        isPlayingDesired = true
 
         let asset = AVURLAsset(url: url)
         let item = AVPlayerItem(asset: asset)
@@ -491,9 +430,12 @@ final class AnimatedArtworkVideoNSView: NSView {
                 forName: .AVPlayerItemDidPlayToEndTime,
                 object: item,
                 queue: .main
-            ) { [weak p] _ in
-                p?.seek(to: .zero)
-                p?.play()
+            ) { [weak self, weak p] _ in
+                MainActor.assumeIsolated {
+                    guard let self, let p, self.hlsPlayer === p else { return }
+                    p.seek(to: .zero)
+                    if self.isPlayingDesired { p.play() }
+                }
             }
             hlsPlayer = p
             playerLayer.player = p
@@ -535,7 +477,6 @@ final class AnimatedArtworkVideoNSView: NSView {
 struct ProgressiveFadeArtworkView: View {
     let image: NSImage?
     let videoURL: URL?
-    let revision: Int
     let isPlaying: Bool
     let isActive: Bool
     let cornerRadius: CGFloat
@@ -545,12 +486,11 @@ struct ProgressiveFadeArtworkView: View {
     @State private var displayedImage: NSImage?
     @State private var outgoingImage: NSImage?
     @State private var incomingOpacity: Double = 1.0
-    @State private var clearOutgoingTask: DispatchWorkItem?
+    @State private var fadeRevision = 0
 
     init(
         image: NSImage?,
         videoURL: URL? = nil,
-        revision: Int,
         isPlaying: Bool,
         isActive: Bool,
         cornerRadius: CGFloat,
@@ -559,7 +499,6 @@ struct ProgressiveFadeArtworkView: View {
     ) {
         self.image = image
         self.videoURL = videoURL
-        self.revision = revision
         self.isPlaying = isPlaying
         self.isActive = isActive
         self.cornerRadius = cornerRadius
@@ -580,7 +519,7 @@ struct ProgressiveFadeArtworkView: View {
                 placeholderArtwork
             }
 
-            if let videoURL, !LyricsMotion.isReduced {
+            if let videoURL, isActive, !LyricsMotion.isReduced {
                 AnimatedArtworkVideoView(
                     url: videoURL,
                     shouldPlay: isPlaying && isActive
@@ -613,13 +552,16 @@ struct ProgressiveFadeArtworkView: View {
             displayedImage = image
             incomingOpacity = 1.0
         }
-        .onChange(of: revision) { _, _ in
+        .onChange(of: image.map(ObjectIdentifier.init)) { _, _ in
             transition(to: image)
         }
-        .onChange(of: image != nil) { _, _ in
-            if displayedImage !== image {
-                transition(to: image)
-            }
+        .task(id: fadeRevision) {
+            guard outgoingImage != nil else { return }
+            do {
+                try await Task.sleep(for: .milliseconds(320))
+                guard !Task.isCancelled else { return }
+                outgoingImage = nil
+            } catch { /* Replaced by a newer fade or the artwork left the view. */ }
         }
     }
 
@@ -650,7 +592,8 @@ struct ProgressiveFadeArtworkView: View {
     }
 
     private func transition(to nextImage: NSImage?) {
-        clearOutgoingTask?.cancel()
+        guard displayedImage !== nextImage else { return }
+        fadeRevision &+= 1
         if LyricsMotion.isReduced {
             outgoingImage = nil
             displayedImage = nextImage
@@ -663,13 +606,6 @@ struct ProgressiveFadeArtworkView: View {
         withAnimation(.easeOut(duration: 0.28)) {
             incomingOpacity = 1.0
         }
-        let work = DispatchWorkItem { [nextImage] in
-            if displayedImage === nextImage {
-                outgoingImage = nil
-            }
-        }
-        clearOutgoingTask = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.32, execute: work)
     }
 }
 
@@ -701,13 +637,23 @@ struct ExplicitBadgeView: View {
 
 // MARK: - Isolated Low-CPU Solid-Color Progress Bar & Timestamps
 
+private struct MiniPlayerProgressSchedule: TimelineSchedule {
+    let isRunning: Bool
+
+    func entries(from startDate: Date, mode: TimelineScheduleMode) -> some Sequence<Date> {
+        PeriodicTimelineSchedule(from: startDate, by: 0.25)
+            .entries(from: startDate, mode: mode)
+            .prefix(isRunning ? Int.max : 0)
+    }
+}
+
 /// Isolated leaf progress bar & tabular timestamps (`1:00` / `-2:00`) using a calm 4 Hz timeline
 /// ONLY while playing and visible. Renders a clean SOLID single color (never a gradient), and
 /// automatically switches to a crisp non-opaque grey when the backdrop exceeds RGB (230, 230, 230).
 struct MiniPlayerProgressBar: View {
     let song: LyricsPlaybackModel
     let isActive: Bool
-    let solidFillColor: Color?
+    let fillColor: Color
     let usePlusLighter: Bool
     var usesDarkSurface: Bool = false
     var useGreyOnLightBackdrop: Bool = false
@@ -729,9 +675,10 @@ struct MiniPlayerProgressBar: View {
         let _ = song.isPlaying
         let _ = song.length
 
-        TimelineView(.periodic(from: .now, by: (song.isPlaying && isActive && !isScrubbing) ? 0.25 : 3600)) { timeline in
+        let isTicking = song.isPlaying && isActive && !isScrubbing
+        TimelineView(MiniPlayerProgressSchedule(isRunning: isTicking)) { timeline in
             let duration = max(0, song.length)
-            let livePos = song.position(at: timeline.date)
+            let livePos = song.position(at: isTicking ? timeline.date : .now)
             let displayPos = isScrubbing ? (scrubFraction * duration) : livePos
             let fraction: Double = duration > 0.1
                 ? min(1.0, max(0.0, displayPos / duration))
@@ -818,16 +765,6 @@ struct MiniPlayerProgressBar: View {
             return Color.white.opacity(0.24)
         }
         return (onDarkSurface ? Color.white : Color.black).opacity(0.24)
-    }
-
-    private var fillColor: Color {
-        if useGreyOnLightBackdrop {
-            return Color(red: 0.36, green: 0.36, blue: 0.39).opacity(0.68)
-        }
-        if let solidFillColor {
-            return solidFillColor
-        }
-        return Color.white.opacity(effectivePlusLighter ? 0.96 : 0.90)
     }
 
     static func formatTime(_ seconds: Double) -> String {
@@ -1121,24 +1058,20 @@ struct MiniPlayerSideSlotButton: View {
     }
 }
 
-// MARK: - Animated Apple Music AutoMix Icon (Pure-GPU CoreAnimation, 0% CPU)
+// MARK: - Animated AutoMix Icon
 
-/// Authentic Apple Music AutoMix icon (two interlocking rings with a live mathematical Venn
-/// intersection lens that smoothly glides, breathes, and crossfades between tracks on the GPU
-/// at 120 fps with 0% CPU, pausing cleanly whenever inactive or paused).
+/// Two stationary rings with an alternating inward pulse.
 struct AutoMixIconView: NSViewRepresentable {
     let isPlaying: Bool
     let isActive: Bool
-    let leadingColor: Color
-    let trailingColor: Color
+    let ink: Color
     var scale: CGFloat = 1.0
 
     func makeNSView(context: Context) -> AutoMixIconNSView {
         let view = AutoMixIconNSView(frame: .zero)
         view.configure(
             shouldAnimate: isPlaying && isActive && !LyricsMotion.isReduced,
-            leading: NSColor(leadingColor),
-            trailing: NSColor(trailingColor),
+            ink: NSColor(ink),
             scale: scale
         )
         return view
@@ -1147,8 +1080,7 @@ struct AutoMixIconView: NSViewRepresentable {
     func updateNSView(_ nsView: AutoMixIconNSView, context: Context) {
         nsView.configure(
             shouldAnimate: isPlaying && isActive && !LyricsMotion.isReduced,
-            leading: NSColor(leadingColor),
-            trailing: NSColor(trailingColor),
+            ink: NSColor(ink),
             scale: scale
         )
     }
@@ -1159,23 +1091,11 @@ struct AutoMixIconView: NSViewRepresentable {
 }
 
 final class AutoMixIconNSView: NSView {
-    private let swayContainer = CALayer()
-    private let lensOuterMaskHolder = CALayer()
-    private let lensInnerGradient = CAGradientLayer()
-    private let lensLeftMask = CAShapeLayer()
-    private let lensRightMask = CAShapeLayer()
-
-    private let ringsGradient = CAGradientLayer()
-    private let ringsMaskContainer = CALayer()
-    private let leftRing = CAShapeLayer()
-    private let rightRing = CAShapeLayer()
-
+    private let rings = [CAShapeLayer(), CAShapeLayer()]
     private var shouldAnimate = false
     private var currentScale: CGFloat = 1.0
-    private var currentLeadingCG: CGColor?
-    private var currentTrailingCG: CGColor?
-    private var isAnimating = false
-    private var lastLaidOutSize: CGSize = .zero
+    private var currentInk: CGColor?
+    private var diameter: CGFloat { 10.4 * currentScale }
 
     override var mouseDownCanMoveWindow: Bool { false }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -1192,46 +1112,15 @@ final class AutoMixIconNSView: NSView {
 
     private func setupLayers() {
         guard let root = layer else { return }
-        root.masksToBounds = false
-
-        swayContainer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
-        swayContainer.masksToBounds = false
-        root.addSublayer(swayContainer)
-
-        // Exact live mathematical Venn intersection (`leftCircle ∩ rightCircle`) via nested GPU masks:
-        // `lensOuterMaskHolder` is masked by `lensRightMask`, and contains `lensInnerGradient` masked by `lensLeftMask`.
-        lensInnerGradient.startPoint = CGPoint(x: 0.0, y: 0.5)
-        lensInnerGradient.endPoint = CGPoint(x: 1.0, y: 0.5)
-        lensInnerGradient.opacity = 0.48
-        lensLeftMask.fillColor = CGColor(gray: 1, alpha: 1)
-        lensLeftMask.anchorPoint = CGPoint(x: 0.5, y: 0.5)
-        lensInnerGradient.mask = lensLeftMask
-
-        lensRightMask.fillColor = CGColor(gray: 1, alpha: 1)
-        lensRightMask.anchorPoint = CGPoint(x: 0.5, y: 0.5)
-        lensOuterMaskHolder.mask = lensRightMask
-        lensOuterMaskHolder.addSublayer(lensInnerGradient)
-        swayContainer.addSublayer(lensOuterMaskHolder)
-
-        // Interlocking stroked rings driven by a shared gradient masked by `leftRing` + `rightRing`.
-        ringsGradient.startPoint = CGPoint(x: 0.0, y: 0.5)
-        ringsGradient.endPoint = CGPoint(x: 1.0, y: 0.5)
-
-        for ring in [leftRing, rightRing] {
-            ring.fillColor = nil
-            ring.strokeColor = CGColor(gray: 1, alpha: 1)
-            ring.anchorPoint = CGPoint(x: 0.5, y: 0.5)
-            ring.lineCap = .round
-            ringsMaskContainer.addSublayer(ring)
+        for ring in rings {
+            ring.fillRule = .evenOdd
+            root.addSublayer(ring)
         }
-        ringsGradient.mask = ringsMaskContainer
-        swayContainer.addSublayer(ringsGradient)
+        updateRingPaths()
     }
 
     override var intrinsicContentSize: NSSize {
-        let diameter = 11.4 * currentScale
-        let maxOffset = 4.0 * currentScale
-        return NSSize(width: diameter + maxOffset * 2 + 2, height: diameter + 4)
+        NSSize(width: diameter + 8 * currentScale, height: diameter)
     }
 
     override func viewDidMoveToWindow() {
@@ -1246,180 +1135,89 @@ final class AutoMixIconNSView: NSView {
 
     override func layout() {
         super.layout()
-        let sizeChanged = abs(bounds.width - lastLaidOutSize.width) > 0.25
-            || abs(bounds.height - lastLaidOutSize.height) > 0.25
-        guard sizeChanged else { return }
-        lastLaidOutSize = bounds.size
         layoutGeometry()
-        if shouldAnimate && window != nil {
-            syncAnimations(forceRestart: true)
-        }
+        syncAnimations()
     }
 
-    func configure(shouldAnimate: Bool, leading: NSColor, trailing: NSColor, scale: CGFloat) {
+    func configure(shouldAnimate: Bool, ink: NSColor, scale: CGFloat) {
         let scaleChanged = abs(currentScale - scale) > 0.005
-        currentScale = scale
         if scaleChanged {
+            currentScale = scale
+            stopAnimations()
             invalidateIntrinsicContentSize()
+            updateRingPaths()
             layoutGeometry()
         }
 
-        let lCG = leading.usingColorSpace(.sRGB)?.cgColor ?? leading.cgColor
-        let tCG = trailing.usingColorSpace(.sRGB)?.cgColor ?? trailing.cgColor
-        if currentLeadingCG != lCG || currentTrailingCG != tCG {
-            currentLeadingCG = lCG
-            currentTrailingCG = tCG
+        let color = ink.usingColorSpace(.sRGB)?.cgColor ?? ink.cgColor
+        if currentInk != color {
+            currentInk = color
             CATransaction.begin()
-            CATransaction.setAnimationDuration(0.24)
-            ringsGradient.colors = [lCG, tCG]
-            lensInnerGradient.colors = [lCG, tCG]
+            CATransaction.setDisableActions(true)
+            for ring in rings { ring.fillColor = color }
             CATransaction.commit()
         }
 
-        if self.shouldAnimate != shouldAnimate || scaleChanged {
-            self.shouldAnimate = shouldAnimate
-            syncAnimations(forceRestart: scaleChanged)
-        }
+        self.shouldAnimate = shouldAnimate
+        syncAnimations()
+    }
+
+    private var circleBounds: CGRect { CGRect(x: 0, y: 0, width: diameter, height: diameter) }
+
+    private func ringPath(thickness: CGFloat) -> CGPath {
+        let outline = circleBounds
+        let inset = thickness * currentScale
+        let path = CGMutablePath()
+        path.addEllipse(in: outline)
+        path.addEllipse(in: outline.insetBy(dx: inset, dy: inset))
+        return path
+    }
+
+    private func updateRingPaths() {
+        let rest = ringPath(thickness: 1.8)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for ring in rings { ring.path = rest }
+        CATransaction.commit()
     }
 
     private func layoutGeometry() {
-        let w = bounds.width
-        let h = bounds.height
-        guard w > 1, h > 1 else { return }
-
-        let diameter = 11.4 * currentScale
-        let strokeW = 1.65 * currentScale
-        let restOffset = 3.1 * currentScale
-        let midX = w * 0.5
-        let midY = h * 0.5
-
-        let strokeInset = strokeW * 0.5
-        let ringRect = CGRect(x: strokeInset, y: strokeInset, width: diameter - strokeW, height: diameter - strokeW)
-        let ringPath = CGPath(ellipseIn: ringRect, transform: nil)
-        let fillPath = CGPath(ellipseIn: CGRect(x: 0, y: 0, width: diameter, height: diameter), transform: nil)
-        let circleBounds = CGRect(x: 0, y: 0, width: diameter, height: diameter)
-
+        let offset = 4 * currentScale
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        swayContainer.bounds = bounds
-        swayContainer.position = CGPoint(x: midX, y: midY)
-
-        lensOuterMaskHolder.frame = bounds
-        lensInnerGradient.frame = bounds
-        ringsGradient.frame = bounds
-        ringsMaskContainer.frame = bounds
-
-        for fillMask in [lensLeftMask, lensRightMask] {
-            fillMask.path = fillPath
-            fillMask.bounds = circleBounds
-        }
-        lensLeftMask.position = CGPoint(x: midX - restOffset, y: midY)
-        lensRightMask.position = CGPoint(x: midX + restOffset, y: midY)
-
-        for ring in [leftRing, rightRing] {
-            ring.path = ringPath
-            ring.lineWidth = strokeW
+        for (i, ring) in rings.enumerated() {
             ring.bounds = circleBounds
+            ring.position = CGPoint(x: bounds.midX + (i == 0 ? -offset : offset), y: bounds.midY)
         }
-        leftRing.position = CGPoint(x: midX - restOffset, y: midY)
-        rightRing.position = CGPoint(x: midX + restOffset, y: midY)
         CATransaction.commit()
     }
 
-    private func syncAnimations(forceRestart: Bool = false) {
-        guard shouldAnimate, window != nil, bounds.width > 1 else {
+    private func syncAnimations() {
+        guard shouldAnimate, window != nil, bounds.width > 1, bounds.height > 1 else {
             stopAnimations()
             return
         }
-        if isAnimating && !forceRestart { return }
-        stopAnimations()
-        isAnimating = true
+        guard rings[0].animation(forKey: "inwardPulse") == nil else { return }
 
-        let midX = bounds.width * 0.5
-        let farOffset = 3.85 * currentScale
-        let nearOffset = 1.95 * currentScale
-        let halfCycle: CFTimeInterval = 1.55
-        let ease = CAMediaTimingFunction(name: .easeInEaseOut)
+        // Both endpoints have the exact same outer path. Only the hole changes size.
+        let thin = ringPath(thickness: 1.15)
+        let thick = ringPath(thickness: 2.8)
         let now = CACurrentMediaTime()
-
-        // 1. Symmetrical glide toward & away from center (two tracks smoothly blending together)
-        func makeGlide(from: CGFloat, to: CGFloat, layer: CALayer) -> CABasicAnimation {
-            let anim = CABasicAnimation(keyPath: "position.x")
-            anim.fromValue = from
-            anim.toValue = to
-            anim.duration = halfCycle
-            anim.autoreverses = true
-            anim.repeatCount = .infinity
-            anim.timingFunction = ease
-            anim.beginTime = layer.convertTime(now, from: nil)
-            return anim
+        for (i, ring) in rings.enumerated() {
+            let pulse = CABasicAnimation(keyPath: "path")
+            pulse.fromValue = i == 0 ? thin : thick
+            pulse.toValue = i == 0 ? thick : thin
+            pulse.duration = 0.8
+            pulse.autoreverses = true
+            pulse.repeatCount = .infinity
+            pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            pulse.beginTime = ring.convertTime(now, from: nil)
+            ring.add(pulse, forKey: "inwardPulse")
         }
-
-        leftRing.add(makeGlide(from: midX - farOffset, to: midX - nearOffset, layer: leftRing), forKey: "amGlide")
-        lensLeftMask.add(makeGlide(from: midX - farOffset, to: midX - nearOffset, layer: lensLeftMask), forKey: "amGlide")
-        rightRing.add(makeGlide(from: midX + farOffset, to: midX + nearOffset, layer: rightRing), forKey: "amGlide")
-        lensRightMask.add(makeGlide(from: midX + farOffset, to: midX + nearOffset, layer: lensRightMask), forKey: "amGlide")
-
-        // 2. Gentle opposing Deck A / Deck B crossfade opacity breath
-        let leftOp = CABasicAnimation(keyPath: "opacity")
-        leftOp.fromValue = Float(0.66)
-        leftOp.toValue = Float(1.0)
-        leftOp.duration = halfCycle
-        leftOp.autoreverses = true
-        leftOp.repeatCount = .infinity
-        leftOp.timingFunction = ease
-        leftOp.beginTime = leftRing.convertTime(now, from: nil)
-        leftRing.add(leftOp, forKey: "amCrossfade")
-
-        let rightOp = CABasicAnimation(keyPath: "opacity")
-        rightOp.fromValue = Float(1.0)
-        rightOp.toValue = Float(0.66)
-        rightOp.duration = halfCycle
-        rightOp.autoreverses = true
-        rightOp.repeatCount = .infinity
-        rightOp.timingFunction = ease
-        rightOp.beginTime = rightRing.convertTime(now, from: nil)
-        rightRing.add(rightOp, forKey: "amCrossfade")
-
-        // 3. Luminous overlap lens blooms brighter right as the two rings merge deepest
-        let lensOp = CABasicAnimation(keyPath: "opacity")
-        lensOp.fromValue = Float(0.28)
-        lensOp.toValue = Float(0.68)
-        lensOp.duration = halfCycle
-        lensOp.autoreverses = true
-        lensOp.repeatCount = .infinity
-        lensOp.timingFunction = ease
-        lensOp.beginTime = lensInnerGradient.convertTime(now, from: nil)
-        lensInnerGradient.add(lensOp, forKey: "amLensPulse")
-
-        // 4. Subtle fluid harmonic sway so the pair feels alive like Apple Music's AutoMix indicator
-        let sway = CABasicAnimation(keyPath: "transform.rotation.z")
-        sway.fromValue = -0.09
-        sway.toValue = 0.09
-        sway.duration = halfCycle * 2.0
-        sway.autoreverses = true
-        sway.repeatCount = .infinity
-        sway.timingFunction = ease
-        sway.beginTime = swayContainer.convertTime(now, from: nil)
-        swayContainer.add(sway, forKey: "amSway")
     }
 
     func stopAnimations() {
-        isAnimating = false
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        swayContainer.removeAllAnimations()
-        swayContainer.transform = CATransform3DIdentity
-        leftRing.removeAllAnimations()
-        leftRing.opacity = 1.0
-        rightRing.removeAllAnimations()
-        rightRing.opacity = 1.0
-        lensLeftMask.removeAllAnimations()
-        lensRightMask.removeAllAnimations()
-        lensInnerGradient.removeAllAnimations()
-        lensInnerGradient.opacity = 0.45
-        CATransaction.commit()
-        layoutGeometry()
+        for ring in rings { ring.removeAnimation(forKey: "inwardPulse") }
     }
 }
 
@@ -1430,8 +1228,7 @@ struct MiniPlayerActivityIndicatorView: View {
     let isAutoMixing: Bool
     let isPlaying: Bool
     let isActive: Bool
-    let leadingColor: Color
-    let trailingColor: Color
+    let ink: Color
     let width: CGFloat
     let height: CGFloat
     let scale: CGFloat
@@ -1447,8 +1244,7 @@ struct MiniPlayerActivityIndicatorView: View {
             LiveWaveformView(
                 isPlaying: isPlaying,
                 isActive: isActive && !isAutoMixing,
-                leadingColor: leadingColor,
-                trailingColor: trailingColor,
+                ink: ink,
                 barCount: 6,
                 barWidth: 2.0 * scale,
                 barSpacing: 1.65 * scale,
@@ -1462,25 +1258,23 @@ struct MiniPlayerActivityIndicatorView: View {
             AutoMixIconView(
                 isPlaying: isPlaying,
                 isActive: isActive && isAutoMixing,
-                leadingColor: leadingColor,
-                trailingColor: trailingColor,
+                ink: ink,
                 scale: scale
             )
             .frame(width: width, height: height)
             .opacity(isAutoMixing ? 1.0 : 0.0)
-            .scaleEffect(reduced ? 1.0 : (isAutoMixing ? 1.0 : 0.72))
             .blur(radius: reduced ? 0.0 : (isAutoMixing ? 0.0 : 4.5))
         }
         .frame(width: width, height: height, alignment: alignment)
         .animation(morphAnim, value: isAutoMixing)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(isAutoMixing ? "AutoMix active" : "Audio visualizer")
+        .accessibilityLabel(isAutoMixing ? "Track transition" : "Audio visualizer")
     }
 }
 
 // MARK: - Live Waveform Color Atmospheric Backdrop (Tunable Saturation & Darkness)
 
-/// Lush multi-stop ambient background built directly from the track's live waveform palette
+/// Multi-stop ambient background built from the track's artwork palette
 /// (`artworkAccentColor` & `artworkSecondaryColor`), with live Settings sliders for saturation
 /// (`0...180%`) and darkness (`0...90%`).
 struct WaveformColorBackdropView: View {
@@ -1714,8 +1508,9 @@ final class MiniPlayerClickNSView: NSView {
 // MARK: - Queue Thumbnail Loader
 
 struct QueueThumbnailView: View {
-    let url: URL?
+    let item: QueueTrackItem
     var scale: CGFloat = 1.0
+    let load: @MainActor () async -> NSImage?
     @State private var image: NSImage?
 
     var body: some View {
@@ -1736,12 +1531,11 @@ struct QueueThumbnailView: View {
         }
         .frame(width: 36 * scale, height: 36 * scale)
         .clipShape(RoundedRectangle(cornerRadius: 8 * scale, style: .continuous))
-        .task(id: url) {
-            guard let url else {
-                image = nil
-                return
-            }
-            image = await TrackMediaExtras.loadImage(from: url)
+        .task(id: item) {
+            image = nil
+            let thumbnail = await load()
+            guard !Task.isCancelled else { return }
+            image = thumbnail
         }
     }
 }

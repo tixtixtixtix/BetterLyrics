@@ -20,6 +20,7 @@ public enum BetterLyricsSettingsTab: String, Hashable, CaseIterable, Sendable {
     case general
     case popOut
     case miniPlayer
+    case sources
 }
 
 /// Better Lyrics — expanded multi-line word-synced lyrics for Droppy's shelf and a pop-out window.
@@ -75,6 +76,7 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
     private var miniPlayerController: MiniPlayerWindowController?
     private var prefObserver: AnyCancellable?
     private var hostDefaultsObserver: NSObjectProtocol?
+    private var pendingPlaybackUpdate: Task<Void, Never>?
     private let layoutInvalidationSubject = PassthroughSubject<ShelfWidgetID, Never>()
 
     /// Manual per-session shelf pin toggled from the widget header or context menu.
@@ -106,9 +108,15 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
         self.miniPlayerController = miniPlayer
 
         controller.onDiscreteStateChange = { [weak self] in
-            self?.updateShelfCollapseState()
-            self?.miniPlayerController?.handlePlaybackStateChanged()
-            self?.objectWillChange.send()
+            // A cached lookup can finish during onAppear. Do not resize any surface
+            // inside the host's current constraint pass, or for intermediate states.
+            guard let self, self.pendingPlaybackUpdate == nil else { return }
+            self.pendingPlaybackUpdate = Task { @MainActor [weak self] in
+                guard !Task.isCancelled, let self, self.host != nil else { return }
+                self.pendingPlaybackUpdate = nil
+                self.updateShelfCollapseState()
+                self.miniPlayerController?.handlePlaybackStateChanged()
+            }
         }
         controller.attach(host: host, owner: self)
 
@@ -218,6 +226,8 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
     }
 
     public func deactivate() {
+        pendingPlaybackUpdate?.cancel()
+        pendingPlaybackUpdate = nil
         prefObserver?.cancel()
         prefObserver = nil
         if let hostDefaultsObserver {
@@ -260,7 +270,6 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
         guard nextCollapsed != isShelfCollapsed else { return }
         isShelfCollapsed = nextCollapsed
         layoutInvalidationSubject.send(Self.widgetID)
-        host?.shelf.invalidateLayout(for: Self.widgetID)
     }
 
     private var currentTraits: ShelfWidgetLayoutTraits {
@@ -325,9 +334,7 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
     }
 
     func openSettings(tab: BetterLyricsSettingsTab? = nil) {
-        if let tab {
-            selectedSettingsTab = tab
-        }
+        selectedSettingsTab = tab ?? .general
         _ = host?.workspace.openSettings()
     }
 
@@ -367,14 +374,34 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
         return LyricFontWeightOption(rawValue: raw) ?? .semibold
     }
 
-    var lyricFontWeightSliderBinding: Binding<Double> {
+    var lyricFontWeightBinding: Binding<LyricFontWeightOption> {
         Binding(
-            get: { Double(self.lyricFontWeight.rawValue) },
-            set: { newVal in
-                let raw = max(0, min(LyricFontWeightOption.allCases.count - 1, Int(newVal.rounded())))
-                self.host?.preferences.setValue(raw, forKey: Self.lyricFontWeightPrefKey)
-            }
+            get: { self.lyricFontWeight },
+            set: { self.host?.preferences.setValue($0.rawValue, forKey: Self.lyricFontWeightPrefKey) }
         )
+    }
+
+    /// Clear only the selected group so that defaults continue to follow the renderer.
+    func restoreWordEffects() {
+        clearPreferences([
+            Self.wordWaveEnabledPrefKey, Self.wordWaveGlowIntensityPrefKey, Self.wordWaveHeightPrefKey,
+            Self.wordWaveScalePrefKey, Self.wordWaveMinDurationPrefKey
+        ])
+    }
+
+    func restoreInstrumentalDots() {
+        clearPreferences([
+            Self.dotsDot1SizePrefKey, Self.dotsDot2SizePrefKey, Self.dotsDot3SizePrefKey,
+            Self.dotsSpacingPrefKey, Self.dotsVerticalPaddingPrefKey, Self.dotsLeadingPaddingPrefKey,
+            Self.dotsPulseSpeedPrefKey, Self.dotsPulseIntensityPrefKey
+        ])
+    }
+
+    private func clearPreferences(_ keys: [String]) {
+        guard let preferences = host?.preferences else { return }
+        for key in keys where preferences.hasValue(forKey: key) {
+            preferences.setValue(nil as Double?, forKey: key)
+        }
     }
 
     /// Relative scale for smaller background vocal lyrics (`0.50 ... 1.00`, default `0.70`).
@@ -496,7 +523,7 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
     var wordWaveConfig: LyricWordWaveConfig {
         var cfg = LyricWordWaveConfig()
         cfg.enabled = host?.preferences.value(forKey: Self.wordWaveEnabledPrefKey, default: true) ?? true
-        cfg.glowIntensity = min(1.0, max(0.0, host?.preferences.value(forKey: Self.wordWaveGlowIntensityPrefKey, default: 0.45) ?? 0.45))
+        cfg.glowIntensity = min(LyricWordWaveConfig.maxGlow, max(0.0, host?.preferences.value(forKey: Self.wordWaveGlowIntensityPrefKey, default: 0.45) ?? 0.45))
         cfg.waveHeight = CGFloat(min(8.0, max(0.0, host?.preferences.value(forKey: Self.wordWaveHeightPrefKey, default: 3.5) ?? 3.5)))
         cfg.waveScale = CGFloat(min(0.12, max(0.0, host?.preferences.value(forKey: Self.wordWaveScalePrefKey, default: 0.04) ?? 0.04)))
         cfg.minDuration = min(2.0, max(0.5, host?.preferences.value(forKey: Self.wordWaveMinDurationPrefKey, default: 0.80) ?? 0.80))
@@ -513,7 +540,7 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
     var wordWaveGlowIntensityPercentBinding: Binding<Double> {
         Binding(
             get: { (self.wordWaveConfig.glowIntensity * 100.0).rounded() },
-            set: { self.host?.preferences.setValue(min(100.0, max(0.0, $0.rounded())) / 100.0, forKey: Self.wordWaveGlowIntensityPrefKey) }
+            set: { self.host?.preferences.setValue(min(LyricWordWaveConfig.maxGlow * 100, max(0.0, $0.rounded())) / 100.0, forKey: Self.wordWaveGlowIntensityPrefKey) }
         )
     }
 
@@ -732,25 +759,25 @@ extension BetterLyricsDroplet: ShelfWidgetCompositionProviding, ShelfWidgetDynam
 
 extension BetterLyricsDroplet: SettingsPaneProviding {
     public func makeSettingsPane(context: SettingsPaneContext) -> AnyView {
-        AnyView(BetterLyricsSettingsPane(droplet: self))
+        let pane = BetterLyricsSettingsPane(droplet: self)
+        guard let host else { return AnyView(pane) }
+        return AnyView(pane.defaultAppStorage(host.preferences.userDefaults))
     }
 
     public var settingsSearchEntries: [SettingsSearchEntry] {
         [
             SettingsSearchEntry(title: "Keep shelf open while playing", keywords: ["lyrics", "shelf", "hold", "pin"]),
-            SettingsSearchEntry(title: "Lyric font boldness", keywords: ["lyrics", "font", "bold", "weight", "thickness", "slider"]),
-            SettingsSearchEntry(title: "Background lyric size", keywords: ["lyrics", "background", "smaller", "vocal", "size", "scale", "slider"]),
-            SettingsSearchEntry(title: "Instrumental dots", keywords: ["lyrics", "instrumental", "dots", "padding", "spacing", "pulse", "speed", "intensity"]),
-            SettingsSearchEntry(title: "Pop-out lyric font size", keywords: ["pop out", "lyrics", "font", "size", "pt", "slider"]),
-            SettingsSearchEntry(title: "Float pop-out window on top", keywords: ["lyrics", "window", "pop out", "float"]),
-            SettingsSearchEntry(title: "Mini player", keywords: ["mini player", "player", "artwork", "controls", "up next", "waveform"]),
-            SettingsSearchEntry(title: "Mini player lyric font size", keywords: ["mini player", "lyrics", "font", "size", "pt", "slider"]),
-            SettingsSearchEntry(title: "Float mini player on top", keywords: ["mini player", "float", "pin", "always on top"]),
-            SettingsSearchEntry(title: "Mini player size", keywords: ["mini player", "size", "scale", "slider"]),
-            SettingsSearchEntry(title: "Mini player background", keywords: ["mini player", "background", "saturation", "darkness", "color", "waveform"]),
-            SettingsSearchEntry(title: "Mini player buttons", keywords: ["mini player", "buttons", "side", "favorite", "up next", "lyrics", "customize"]),
-            SettingsSearchEntry(title: "Sources", keywords: ["apple music", "spotify", "kaset", "kasetplus", "lyrics"]),
-            SettingsSearchEntry(title: "Credits", keywords: ["unison", "better lyrics", "lyricsplus", "lrclib", "providers", "attribution"]),
+            SettingsSearchEntry(title: "Lyric font weight", keywords: ["lyrics", "bold", "boldness", "text", "type"]),
+            SettingsSearchEntry(title: "Backing vocal size", keywords: ["lyrics", "background", "font", "scale"]),
+            SettingsSearchEntry(title: "Held words", keywords: ["lyrics", "wave", "glow", "intensity", "duration", "belted", "effects"]),
+            SettingsSearchEntry(title: "Instrumental dots", keywords: ["lyrics", "breaks", "padding", "spacing", "pulse", "speed", "size"]),
+            SettingsSearchEntry(title: "Pop-out lyrics", keywords: ["pop out", "window", "size", "font", "float", "always on top", "shortcut"]),
+            SettingsSearchEntry(title: "Mini player", keywords: ["window", "scale", "size", "lyrics", "font", "float", "always on top", "shortcut"]),
+            SettingsSearchEntry(title: "Mini player background", keywords: ["saturation", "darkness", "color", "rim", "highlight", "waveform"]),
+            SettingsSearchEntry(title: "Mini player buttons", keywords: ["controls", "side", "option", "favorite", "up next", "shuffle", "repeat"]),
+            SettingsSearchEntry(title: "Sources", keywords: ["apple music", "spotify", "kaset", "kasetplus", "automation", "access", "active player"]),
+            SettingsSearchEntry(title: "Reload lyrics", keywords: ["sources", "refresh", "retry", "cache"]),
+            SettingsSearchEntry(title: "Lyrics providers", keywords: ["sources", "credits", "unison", "better lyrics", "lyricsplus", "lrclib", "attribution"]),
         ]
     }
 }

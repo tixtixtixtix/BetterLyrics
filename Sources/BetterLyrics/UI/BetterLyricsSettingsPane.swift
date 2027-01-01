@@ -1,222 +1,241 @@
 import DroppyKit
 import SwiftUI
 
-/// Native Droppy Settings pane for Better Lyrics with a sliding Liquid Glass tab bar switching
-/// cleanly between General lyrics settings, Lyrics pop-out window settings, and Mini player settings.
 struct BetterLyricsSettingsPane: View {
     @ObservedObject var droplet: BetterLyricsDroplet
+    @State private var showsDotDetails = false
+    @State private var sourceWatch = UUID()
 
-    private var activeTab: BetterLyricsSettingsTab {
-        droplet.selectedSettingsTab ?? .general
+    private var tab: BetterLyricsSettingsTab { droplet.selectedSettingsTab ?? .general }
+    private var song: LyricsPlaybackModel { droplet.controller.song }
+    private var enabledSources: [MediaSourceApp] {
+        MediaSourceApp.allCases.filter { droplet.isSourceEnabled($0) }
+    }
+    private var blockedSources: [MediaSourceApp] {
+        enabledSources.filter { song.permissionDeniedSources.contains($0) }
     }
 
     var body: some View {
         DropletSettingsPane {
-            HStack {
-                Spacer(minLength: 0)
-                DropletGlassTabBar(
-                    "Settings section",
-                    items: [
-                        DropletGlassTabBarItem(
-                            id: BetterLyricsSettingsTab.general,
-                            title: "General",
-                            systemImage: "quote.bubble",
-                            showsTitle: true
-                        ),
-                        DropletGlassTabBarItem(
-                            id: BetterLyricsSettingsTab.popOut,
-                            title: "Pop-out",
-                            systemImage: "rectangle.on.rectangle",
-                            showsTitle: true
-                        ),
-                        DropletGlassTabBarItem(
-                            id: BetterLyricsSettingsTab.miniPlayer,
-                            title: "Mini player",
-                            systemImage: "play.rectangle.fill",
-                            showsTitle: true
-                        ),
-                    ],
-                    selection: $droplet.selectedSettingsTab,
-                    size: .toolbar
-                )
-                Spacer(minLength: 0)
-            }
-            .padding(.bottom, 4)
+            DropletGlassTabBar(
+                "Settings section",
+                items: [
+                    DropletGlassTabBarItem(id: BetterLyricsSettingsTab.general, title: "Lyrics", systemImage: "quote.bubble", showsTitle: true),
+                    DropletGlassTabBarItem(id: .popOut, title: "Pop-out", systemImage: "macwindow", showsTitle: true),
+                    DropletGlassTabBarItem(id: .miniPlayer, title: "Mini player", systemImage: "play.rectangle", showsTitle: true),
+                    DropletGlassTabBarItem(id: .sources, title: "Sources", systemImage: "music.note.list", showsTitle: true, badge: blockedSources.count),
+                ],
+                selection: $droplet.selectedSettingsTab
+            )
+            .frame(maxWidth: .infinity)
+            .listRowBackground(Color.clear)
 
-            switch activeTab {
+            if tab != .sources {
+                SettingsLyricsPreview(droplet: droplet, tab: tab)
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+            }
+
+            switch tab {
             case .general:
-                generalTabContent
+                lyricSettings
             case .popOut:
-                popOutTabContent
+                windowSettings
             case .miniPlayer:
-                miniPlayerTabContent
+                windowSettings
+                miniPlayerSettings
+            case .sources:
+                sourceSettings
             }
         }
     }
 
-    // MARK: - General Lyrics Settings
+    // MARK: - Lyrics
 
-    @ViewBuilder
-    private var generalTabContent: some View {
+    @ViewBuilder private var lyricSettings: some View {
         DropletSettingsCard {
             DropletToggleRow(
                 title: "Keep shelf open while playing",
-                subtitle: "Holds Droppy's shelf open while Better Lyrics is visible and music is playing.",
+                subtitle: "Keeps the shelf open while the lyrics widget is visible and music is playing.",
                 isOn: droplet.holdShelfWhilePlayingBinding
             )
-            DropletSliderRow(
-                title: "Lyric font boldness",
-                value: droplet.lyricFontWeight.displayName,
-                binding: droplet.lyricFontWeightSliderBinding,
-                range: 0...4,
-                step: 1
-            )
-            DropletSliderRow(
-                title: "Background lyric size",
-                value: "\(Int((droplet.bgLyricFontScale * 100).rounded()))%",
-                binding: droplet.bgLyricFontScalePercentBinding,
-                range: 50...100,
-                step: 5
-            )
-            DropletControlRow(title: "Active player") {
-                DropletValuePill(text: activePlayerStatus)
+            settingsUnifiedPickerRow(
+                title: "Lyric font weight", subtitle: "", options: LyricFontWeightOption.allCases,
+                groupPosition: .middle, isSelected: { $0 == droplet.lyricFontWeight },
+                action: { droplet.lyricFontWeightBinding.wrappedValue = $0 }
+            ) { weight, selected, enabled in
+                settingsUnifiedSegmentLabel(
+                    icon: "textformat", title: weight.displayName, isSelected: selected, isEnabled: enabled
+                )
             }
-            if !droplet.controller.song.permissionDeniedSources.isEmpty {
-                DropletControlRow(
-                    title: "Automation access",
-                    infoTip: "Allow Droppy to read playback state in System Settings."
-                ) {
-                    Button("Open System Settings") {
-                        droplet.openAutomationSettings()
-                    }
-                }
-            }
-            DropletControlRow(
-                title: "Reload lyrics",
-                infoTip: "Clear the cached lookup for the current track and fetch again."
-            ) {
-                Button("Refresh") {
-                    droplet.controller.retryLyrics()
-                }
-                .disabled(!droplet.controller.song.hasTrack)
-            }
+            slider("Backing vocal size", droplet.bgLyricFontScalePercentBinding, 50...100, step: 5)
         }
 
+        let wave = droplet.wordWaveConfig
         DropletSettingsSection {
-            settingsSectionHeader("Word glow & wave")
+            EffectHeader("Held words", changed: wave != LyricWordWaveConfig(), restore: droplet.restoreWordEffects)
         } content: {
-            let wave = droplet.wordWaveConfig
             DropletSettingsCard {
                 DropletToggleRow(
-                    title: "Belted word glow & wave",
-                    subtitle: "Lifts sustained words in a flowing wave with a glow that builds as notes are held longer.",
+                    title: "Glow and wave",
+                    subtitle: "Words lift and glow as the singer holds a note in word-synced lyrics.",
                     isOn: droplet.wordWaveEnabledBinding
                 )
                 if wave.enabled {
-                    DropletSliderRow(
-                        title: "Glow intensity",
-                        value: "\(Int((wave.glowIntensity * 100).rounded()))%",
-                        binding: droplet.wordWaveGlowIntensityPercentBinding,
-                        range: 0...100,
-                        step: 5
-                    )
-                    DropletSliderRow(
-                        title: "Wave height",
-                        value: String(format: "%.1f pt", Double(wave.waveHeight)),
-                        binding: droplet.wordWaveHeightBinding,
-                        range: 0...8,
-                        step: 0.5
-                    )
-                    DropletSliderRow(
-                        title: "Wave scale",
-                        value: "\(Int((wave.waveScale * 100).rounded()))%",
-                        binding: droplet.wordWaveScalePercentBinding,
-                        range: 0...12,
-                        step: 1
-                    )
-                    DropletSliderRow(
-                        title: "Trigger length",
-                        value: String(format: "%.1f s", wave.minDuration),
-                        binding: droplet.wordWaveMinDurationBinding,
-                        range: 0.5...2.0,
-                        step: 0.1
-                    )
+                    slider("Minimum duration", droplet.wordWaveMinDurationBinding, 0.5...2, step: 0.1, unit: " s")
+                    slider("Glow intensity", droplet.wordWaveGlowIntensityPercentBinding, 0...(LyricWordWaveConfig.maxGlow * 100), step: 5)
+                    slider("Wave height", droplet.wordWaveHeightBinding, 0...8, step: 0.5, unit: " pt")
+                    slider("Word enlargement", droplet.wordWaveScalePercentBinding, 0...12)
+                }
+            }
+        }
+
+        let dots = droplet.instrumentalDotsConfig
+        DropletSettingsSection {
+            EffectHeader("Instrumental breaks", changed: dots != InstrumentalDotsConfig(), restore: droplet.restoreInstrumentalDots)
+        } content: {
+            DropletSettingsCard {
+                DropletControlRow(title: "Instrumental dots", infoTip: "Three dots show how long until the next line.") {
+                    HStack(spacing: DroppySpacing.lg) {
+                        HStack(spacing: dots.spacing) {
+                            ForEach([dots.dot1Size, dots.dot2Size, dots.dot3Size].indices, id: \.self) { index in
+                                let size = [dots.dot1Size, dots.dot2Size, dots.dot3Size][index]
+                                Circle().frame(width: size, height: size)
+                            }
+                        }
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                        Button {
+                            showsDotDetails.toggle()
+                        } label: {
+                            Label(showsDotDetails ? "Hide details" : "Show details", systemImage: showsDotDetails ? "chevron.up" : "chevron.down")
+                        }
+                        .accessibilityLabel(showsDotDetails ? "Hide dot settings" : "Show dot settings")
+                    }
+                }
+                if showsDotDetails {
+                    slider("Pulse intensity", droplet.dotsPulseIntensityPercentBinding, 0...50, step: 2)
+                    slider("Pulse speed", droplet.dotsPulseSpeedBinding, 0.2...3, step: 0.1, unit: " Hz")
+                        .disabled(dots.pulseIntensity == 0)
+                    slider("First dot size", droplet.dotsDot1SizeBinding, 4...16, step: 0.5, unit: " pt")
+                    slider("Second dot size", droplet.dotsDot2SizeBinding, 4...16, step: 0.5, unit: " pt")
+                    slider("Third dot size", droplet.dotsDot3SizeBinding, 4...16, step: 0.5, unit: " pt")
+                    slider("Dot spacing", droplet.dotsSpacingBinding, 2...18, step: 0.5, unit: " pt")
+                    slider("Vertical padding", droplet.dotsVerticalPaddingBinding, 0...28, unit: " pt")
+                    slider("Edge padding", droplet.dotsLeadingPaddingBinding, 0...24, unit: " pt")
+                }
+            }
+        }
+    }
+
+    // MARK: - Floating windows
+
+    private var windowSettings: some View {
+        let mini = tab == .miniPlayer
+        let open = mini ? droplet.isMiniPlayerOpen : droplet.isPopOutOpen
+        return DropletSettingsCard {
+            DropletControlRow(
+                title: mini ? "Mini player" : "Pop-out lyrics",
+                infoTip: mini ? "Hides when idle and returns when music resumes." : "Opens synced lyrics in a resizable window."
+            ) {
+                Button(open ? "Close" : "Open") {
+                    if mini { droplet.toggleMiniPlayer() } else { droplet.togglePopOutWindow() }
+                }
+                .dropletSettingsButton(prominent: !open)
+            }
+            DropletToggleRow(
+                title: "Keep above other windows",
+                isOn: mini ? droplet.miniPlayerAlwaysOnTopBinding : droplet.popOutAlwaysOnTopBinding
+            )
+            if mini {
+                slider("Player size", droplet.miniPlayerScalePercentBinding, 75...135, step: 5)
+            }
+            slider("Lyric font size", mini ? droplet.miniPlayerLyricFontSizeSliderBinding : droplet.popOutLyricFontSizeSliderBinding, 12...32, unit: " pt")
+            DropletControlRow(title: "Keyboard shortcut") {
+                Button("Set in Shortcuts…") { droplet.openShortcuts() }
+            }
+        }
+    }
+
+    @ViewBuilder private var miniPlayerSettings: some View {
+        DropletSettingsSection {
+            settingsSectionHeader("Expanded player background")
+        } content: {
+            DropletSettingsCard {
+                slider("Saturation", droplet.miniPlayerBgSaturationPercentBinding, 0...180, step: 5)
+                slider("Darkness", droplet.miniPlayerBgDarknessPercentBinding, 0...90, step: 5)
+                slider("Edge highlight", droplet.miniPlayerRimIntensityPercentBinding, 0...100, step: 5)
+            }
+        }
+
+        DropletSettingsSection {
+            settingsSectionHeader("Playback buttons")
+        } content: {
+            DropletSettingsCard {
+                actionPicker("Left button", selection: droplet.miniPlayerLeftActionBinding)
+                actionPicker("Right button", selection: droplet.miniPlayerRightActionBinding)
+            }
+        }
+        DropletSettingsSection {
+            settingsSectionHeader("While holding Option (⌥)")
+        } content: {
+            DropletSettingsCard {
+                actionPicker("Left button", selection: droplet.miniPlayerLeftAltActionBinding, alternate: true)
+                actionPicker("Right button", selection: droplet.miniPlayerRightAltActionBinding, alternate: true)
+            }
+        }
+    }
+
+    private func actionPicker(_ title: String, selection: Binding<MiniPlayerSideAction>, alternate: Bool = false) -> some View {
+        settingsUnifiedPickerRow(
+            title: title, subtitle: "", options: MiniPlayerSideAction.allCases,
+            accessibilityLabel: alternate ? "\(title) while holding Option" : title,
+            groupPosition: .only, isSelected: { $0 == selection.wrappedValue },
+            action: { selection.wrappedValue = $0 }
+        ) { action, selected, enabled in
+            let useDefault = alternate && action == .none
+            settingsUnifiedSegmentLabel(
+                icon: useDefault ? "arrow.uturn.backward" : action.settingsIcon,
+                title: useDefault ? "Use normal action" : action.displayName,
+                isSelected: selected, isEnabled: enabled
+            )
+        }
+    }
+
+    // MARK: - Sources
+
+    @ViewBuilder private var sourceSettings: some View {
+        DropletSettingsCard {
+            DropletControlRow(title: "Active player") {
+                DropletValuePill(text: playerStatus)
+            }
+            .onAppear { droplet.controller.registerVisibleSurface(sourceWatch, isShelfWidget: false) }
+            .onDisappear { droplet.controller.unregisterVisibleSurface(sourceWatch, isShelfWidget: false) }
+
+            if let source = song.sourceApp, enabledSources.contains(source), song.hasTrack {
+                DropletControlRow(title: "Current lyrics", infoTip: "Reload clears the saved result for this track and searches again.") {
+                    HStack(spacing: DroppySpacing.md) {
+                        DropletValuePill(text: lyricsStatus)
+                        Button("Reload") { droplet.controller.retryLyrics() }
+                            .disabled(song.title.isEmpty || song.lyrics == .loading)
+                    }
+                }
+            }
+            if !blockedSources.isEmpty {
+                let apps = blockedSources.map(\.displayName).formatted(.list(type: .and))
+                DropletControlRow(title: "Allow access to \(apps)") {
+                    Button("Open System Settings…") { droplet.openAutomationSettings() }
                 }
             }
         }
 
         DropletSettingsSection {
-            settingsSectionHeader("Instrumental dots")
-        } content: {
-            let dots = droplet.instrumentalDotsConfig
-            DropletSettingsCard {
-                DropletSliderRow(
-                    title: "Dot 1 size",
-                    value: String(format: "%.1f pt", Double(dots.dot1Size)),
-                    binding: droplet.dotsDot1SizeBinding,
-                    range: 4...16,
-                    step: 0.5
-                )
-                DropletSliderRow(
-                    title: "Dot 2 size",
-                    value: String(format: "%.1f pt", Double(dots.dot2Size)),
-                    binding: droplet.dotsDot2SizeBinding,
-                    range: 4...16,
-                    step: 0.5
-                )
-                DropletSliderRow(
-                    title: "Dot 3 size",
-                    value: String(format: "%.1f pt", Double(dots.dot3Size)),
-                    binding: droplet.dotsDot3SizeBinding,
-                    range: 4...16,
-                    step: 0.5
-                )
-                DropletSliderRow(
-                    title: "Dot spacing",
-                    value: String(format: "%.1f pt", Double(dots.spacing)),
-                    binding: droplet.dotsSpacingBinding,
-                    range: 2...18,
-                    step: 0.5
-                )
-                DropletSliderRow(
-                    title: "Vertical padding",
-                    value: "\(Int(dots.verticalPadding.rounded())) pt",
-                    binding: droplet.dotsVerticalPaddingBinding,
-                    range: 0...28,
-                    step: 1
-                )
-                DropletSliderRow(
-                    title: "Edge padding",
-                    value: "\(Int(dots.leadingPadding.rounded())) pt",
-                    binding: droplet.dotsLeadingPaddingBinding,
-                    range: 0...24,
-                    step: 1
-                )
-                DropletSliderRow(
-                    title: "Pulse speed",
-                    value: String(format: "%.1f×", dots.pulseSpeed),
-                    binding: droplet.dotsPulseSpeedBinding,
-                    range: 0.2...3.0,
-                    step: 0.1
-                )
-                DropletSliderRow(
-                    title: "Pulse intensity",
-                    value: "\(Int((dots.pulseIntensity * 100).rounded()))%",
-                    binding: droplet.dotsPulseIntensityPercentBinding,
-                    range: 0...50,
-                    step: 2
-                )
-            }
-        }
-
-        DropletSettingsSection {
-            settingsSectionHeader("Sources")
+            settingsSectionHeader("Music apps")
         } content: {
             DropletSettingsCard {
                 ForEach(MediaSourceApp.allCases) { source in
                     DropletToggleRow(
-                        title: source.displayName,
-                        subtitle: sourceSubtitle(for: source),
+                        title: source.displayName, subtitle: sourceSubtitle(for: source),
                         isOn: droplet.sourceEnabledBinding(for: source)
                     )
                 }
@@ -224,199 +243,98 @@ struct BetterLyricsSettingsPane: View {
         }
 
         DropletSettingsSection {
-            settingsSectionHeader("Credits")
+            settingsSectionHeader("Lyrics providers")
         } content: {
             DropletSettingsCard {
                 ForEach(LyricsProvider.allCases) { provider in
-                    DropletControlRow(
-                        title: provider.displayName,
-                        infoTip: provider.subtitle
-                    ) {
-                        HStack(spacing: 6) {
-                            if let websiteURL = provider.websiteURL {
-                                Button("Website") {
-                                    droplet.openURL(websiteURL)
-                                }
+                    DropletControlRow(title: provider.displayName, infoTip: provider.subtitle) {
+                        HStack(spacing: DroppySpacing.md) {
+                            if let url = provider.websiteURL {
+                                Button("Website") { droplet.openURL(url) }
+                                    .accessibilityLabel("\(provider.displayName) website")
                             }
-                            Button("GitHub") {
-                                droplet.openURL(provider.repositoryURL)
-                            }
+                            Button("GitHub") { droplet.openURL(provider.repositoryURL) }
+                                .accessibilityLabel("\(provider.displayName) on GitHub")
                         }
+                        .buttonStyle(.borderless)
                     }
                 }
             }
         }
     }
 
-    // MARK: - Pop-Out Window Settings
-
-    @ViewBuilder
-    private var popOutTabContent: some View {
-        DropletSettingsCard {
-            DropletControlRow(
-                title: "Pop-out window",
-                infoTip: "Show expanded synced lyrics in a resizable floating window."
-            ) {
-                Button(droplet.isPopOutOpen ? "Close" : "Open") {
-                    droplet.togglePopOutWindow()
-                }
-            }
-            DropletToggleRow(
-                title: "Float pop-out window on top",
-                subtitle: "Keeps the pop-out lyrics window above other apps.",
-                isOn: droplet.popOutAlwaysOnTopBinding
-            )
-            DropletSliderRow(
-                title: "Lyric font size",
-                value: "\(Int(droplet.popOutLyricFontSize.rounded())) pt",
-                binding: droplet.popOutLyricFontSizeSliderBinding,
-                range: 12...32,
-                step: 1
-            )
-            DropletControlRow(
-                title: "Keyboard shortcut",
-                infoTip: "Toggle the pop-out lyrics window from anywhere."
-            ) {
-                Button("Configure") {
-                    droplet.openShortcuts()
-                }
-            }
+    private var playerStatus: String {
+        guard !enabledSources.isEmpty else { return String(dropletLocalized: "Enable a music app below") }
+        guard song.hasTrack, let source = song.sourceApp, enabledSources.contains(source) else {
+            return String(dropletLocalized: "Nothing playing")
         }
+        let state = song.isPlaying ? String(dropletLocalized: "Playing") : String(dropletLocalized: "Paused")
+        return "\(source.displayName) · \(state)"
     }
 
-    // MARK: - Mini Player Settings
-
-    private var sideButtonOptions: [SettingsPickerOption<MiniPlayerSideAction>] {
-        MiniPlayerSideAction.allCases.map { action in
-            SettingsPickerOption(id: action, title: action.displayName, icon: action.settingsIcon)
-        }
-    }
-
-    @ViewBuilder
-    private var miniPlayerTabContent: some View {
-        DropletSettingsCard {
-            DropletControlRow(
-                title: "Mini player",
-                infoTip: "Floating player with Mini, Compact, Expanded, Lyrics, and Up Next views. Automatically collapses when nothing is playing and reappears when music resumes."
-            ) {
-                Button(droplet.isMiniPlayerOpen ? "Close" : "Open") {
-                    droplet.toggleMiniPlayer()
-                }
-            }
-            DropletToggleRow(
-                title: "Float mini player on top",
-                subtitle: "Keeps the mini player above other apps like the pinned lyrics window.",
-                isOn: droplet.miniPlayerAlwaysOnTopBinding
-            )
-            DropletSliderRow(
-                title: "Size",
-                value: "\(Int((droplet.miniPlayerScale * 100).rounded()))%",
-                binding: droplet.miniPlayerScalePercentBinding,
-                range: 75...135,
-                step: 5
-            )
-            DropletSliderRow(
-                title: "Lyric font size",
-                value: "\(Int(droplet.miniPlayerLyricFontSize.rounded())) pt",
-                binding: droplet.miniPlayerLyricFontSizeSliderBinding,
-                range: 12...32,
-                step: 1
-            )
-            DropletSliderRow(
-                title: "Background saturation",
-                value: "\(Int((droplet.miniPlayerBgSaturation * 100).rounded()))%",
-                binding: droplet.miniPlayerBgSaturationPercentBinding,
-                range: 0...180,
-                step: 5
-            )
-            DropletSliderRow(
-                title: "Background darkness",
-                value: "\(Int((droplet.miniPlayerBgDarkness * 100).rounded()))%",
-                binding: droplet.miniPlayerBgDarknessPercentBinding,
-                range: 0...90,
-                step: 5
-            )
-            DropletSliderRow(
-                title: "Rim highlight",
-                value: "\(Int((droplet.miniPlayerRimIntensity * 100).rounded()))%",
-                binding: droplet.miniPlayerRimIntensityPercentBinding,
-                range: 0...100,
-                step: 5
-            )
-            DropletControlRow(
-                title: "Keyboard shortcut",
-                infoTip: "Toggle the mini player from anywhere."
-            ) {
-                Button("Configure") {
-                    droplet.openShortcuts()
-                }
-            }
-        }
-
-        DropletSettingsSection {
-            settingsSectionHeader("Buttons")
-        } content: {
-            DropletSettingsCard {
-                DropletControlRow(
-                    title: "Left button",
-                    infoTip: "Primary action on the leading side of the playback controls."
-                ) {
-                    DropletLiquidMenuPicker(
-                        "Left button",
-                        selection: droplet.miniPlayerLeftActionBinding,
-                        options: sideButtonOptions
-                    )
-                }
-                DropletControlRow(
-                    title: "Left button (Option)",
-                    infoTip: "Alternate action shown when holding the Option key."
-                ) {
-                    DropletLiquidMenuPicker(
-                        "Left button (Option)",
-                        selection: droplet.miniPlayerLeftAltActionBinding,
-                        options: sideButtonOptions
-                    )
-                }
-                DropletControlRow(
-                    title: "Right button",
-                    infoTip: "Primary action on the trailing side of the playback controls."
-                ) {
-                    DropletLiquidMenuPicker(
-                        "Right button",
-                        selection: droplet.miniPlayerRightActionBinding,
-                        options: sideButtonOptions
-                    )
-                }
-                DropletControlRow(
-                    title: "Right button (Option)",
-                    infoTip: "Alternate action shown when holding the Option key."
-                ) {
-                    DropletLiquidMenuPicker(
-                        "Right button (Option)",
-                        selection: droplet.miniPlayerRightAltActionBinding,
-                        options: sideButtonOptions
-                    )
-                }
-            }
+    private var lyricsStatus: String {
+        switch song.lyrics {
+        case .idle: return String(dropletLocalized: "Waiting")
+        case .loading: return String(dropletLocalized: "Searching…")
+        case .unavailable: return String(dropletLocalized: "No lyrics found")
+        case .loaded(_, let synced, let credit):
+            let format = synced ? String(dropletLocalized: "Synced") : String(dropletLocalized: "Plain text")
+            guard let credit else { return format }
+            return "\(credit.provider.displayName) · \(format)"
         }
     }
 
     private func sourceSubtitle(for source: MediaSourceApp) -> String {
         switch source {
-        case .music:
-            return "Reads live playback position, artwork, queue, and supports tap-to-seek."
-        case .spotify:
-            return "Reads live playback position, artwork, and supports tap-to-seek."
-        case .kaset, .kasetPlus:
-            return "Reads YouTube Music playback, artwork, likes, and Up Next queue."
+        case .music: "Supports tap to seek, favorites and Up Next."
+        case .spotify: "Supports tap to seek."
+        case .kaset, .kasetPlus: "Shows YouTube Music playback, likes and Up Next."
         }
     }
 
-    private var activePlayerStatus: String {
-        let song = droplet.controller.song
-        guard song.hasTrack, let source = song.sourceApp else {
-            return "None"
+    private func slider(
+        _ title: String, _ binding: Binding<Double>, _ range: ClosedRange<Double>,
+        step: Double = 1, unit: String = "%"
+    ) -> some View {
+        let digits = step < 1 ? 1 : 0
+        let value = binding.wrappedValue.formatted(.number.precision(.fractionLength(digits)))
+        return DropletSliderRow(title: title, value: value + unit, binding: binding, range: range, step: step)
+    }
+}
+
+private struct EffectHeader: View {
+    let title: String
+    let changed: Bool
+    let restore: () -> Void
+    @State private var confirming = false
+
+    init(_ title: String, changed: Bool, restore: @escaping () -> Void) {
+        self.title = title
+        self.changed = changed
+        self.restore = restore
+    }
+
+    var body: some View {
+        HStack {
+            settingsSectionHeader(LocalizedStringKey(title))
+            Spacer()
+            if changed {
+                Button("Restore defaults") {
+                    confirming = true
+                    Task { @MainActor in
+                        defer { confirming = false }
+                        guard await DropletConfirmationDialog.confirm(
+                            title: "Restore defaults for \(title.lowercased())?",
+                            message: "Only the settings in this section will change.",
+                            confirmTitle: "Restore defaults", symbol: "arrow.counterclockwise"
+                        ) else { return }
+                        restore()
+                    }
+                }
+                .buttonStyle(.borderless)
+                .disabled(confirming)
+                .accessibilityLabel("Restore defaults for \(title.lowercased())")
+            }
         }
-        return song.isPlaying ? "\(source.displayName) · Playing" : "\(source.displayName) · Paused"
     }
 }
