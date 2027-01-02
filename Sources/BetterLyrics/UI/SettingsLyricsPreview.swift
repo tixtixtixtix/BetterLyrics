@@ -131,6 +131,9 @@ struct SettingsLyricsPreview: View {
         .onChange(of: droplet.revealsBackingVocals, initial: true) { _, enabled in
             sample.revealsBackingVocals = enabled
         }
+        .onChange(of: droplet.wordByWordLyrics, initial: true) { _, enabled in
+            sample.wordByWordEnabled = enabled
+        }
         .onChange(of: reduceMotion) { _, reduced in
             if reduced { replay = false }
         }

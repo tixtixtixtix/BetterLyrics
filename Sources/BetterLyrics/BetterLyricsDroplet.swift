@@ -48,9 +48,12 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
     static let popOutWasOpenPrefKey = "popout.wasOpen"
     static let popOutFramePrefKey = "popout.frame"
     private static let droppyThinTimelinePrefKey = "mediaWidgetThinTimeline" as CFString
-    private static let droppySurfaceAppearancePrefKey = "dropletsSurfaceAppearance" as CFString
-    private static let droppyTransparentBgPrefKey = "useTransparentBackground" as CFString
-    private static let droppyFrostLevelPrefKey = "liquidGlassFrostLevel" as CFString
+    private static let droppyCircularHoverPrefKey = "mediaControlsCircularHover" as CFString
+    private static let droppySkipSecondsPrefKey = "mediaControlsSkipSeconds" as CFString
+    private static let droppyMotionArtworkPrefKey = "liquidPlayerMotionArtwork" as CFString
+    private static let droppyWordByWordPrefKey = "wordByWordLyrics" as CFString
+    private static let droppyLiveAudioVisualizerPrefKey = "liveAudioVisualizer" as CFString
+    private static let droppyAppleMusicAutomixPrefKey = "enableAppleMusicAutomixIndicator" as CFString
 
     private static let dotsDot1SizePrefKey = "instrumentalDots.dot1Size"
     private static let dotsDot2SizePrefKey = "instrumentalDots.dot2Size"
@@ -102,10 +105,18 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
     @Published public private(set) var isShelfCollapsed = false
     /// Mirrors Droppy's own "Thinner progress bar" setting (`mediaWidgetThinTimeline`).
     @Published public private(set) var useThinProgressBar = false
-    /// Frost veil strength (`0...1`) applied to small glass surfaces (Mini & Stash bar) to match Compact's frost.
-    @Published public private(set) var droppySmallSurfaceFrostAmount = 0.0
-    /// `true` when Droppy's droplet surface appearance is opaque black so light-mode controls keep white ink.
-    @Published public private(set) var droppyPanelUsesDarkSurface = false
+    /// Mirrors Droppy's "Round button highlights" setting (`mediaControlsCircularHover`).
+    @Published public private(set) var useRoundHighlights = false
+    /// Mirrors Droppy's "Skip 10 seconds" setting (`mediaControlsSkipSeconds`).
+    @Published public private(set) var skipTenSeconds = false
+    /// Mirrors Droppy's "Moving album art" setting (`liquidPlayerMotionArtwork`).
+    @Published public private(set) var animatedAlbumArtEnabled = true
+    /// Mirrors Droppy's "Word-by-word lyrics" setting (`wordByWordLyrics`).
+    @Published public private(set) var wordByWordLyrics = true
+    /// Mirrors Droppy's "React to live audio" setting (`liveAudioVisualizer`).
+    @Published public private(set) var liveAudioVisualizer = true
+    /// Mirrors Droppy's "Apple Music Automix animation" setting (`enableAppleMusicAutomixIndicator`).
+    @Published public private(set) var appleMusicAutomixEnabled = true
     /// Active tab in Better Lyrics' Settings pane (supports deep-linking directly from Mini Player).
     @Published var selectedSettingsTab: BetterLyricsSettingsTab? = .general
     @Published private(set) var isLowPowerModeActive = false
@@ -451,36 +462,62 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
             useThinProgressBar = thin
         }
 
-        let transparent = Self.readDroppyBoolPreference(Self.droppyTransparentBgPrefKey, default: true)
-        let appearance = (CFPreferencesCopyAppValue(Self.droppySurfaceAppearancePrefKey, kCFPreferencesCurrentApplication) as? String)
-            ?? "liquidGlass"
-        let frostLevel = min(1.0, max(0.0, Self.readDroppyDoublePreference(Self.droppyFrostLevelPrefKey, default: 0.0)))
-
-        let usesDarkSurface = !transparent || appearance == "black"
-        // Apply the small-surface `.popover` frost veil ONLY in Liquid Glass mode — never over
-        // Dynamic Glass or Black, where an overlay frost layer replaces Droppy's Dynamic Glass look.
-        let nextFrost: Double = (transparent && appearance == "liquidGlass" && frostLevel > 0.01) ? frostLevel : 0.0
-
-        if droppyPanelUsesDarkSurface != usesDarkSurface {
-            droppyPanelUsesDarkSurface = usesDarkSurface
+        let roundHighlights = Self.readDroppyBoolPreference(Self.droppyCircularHoverPrefKey, default: false)
+        if useRoundHighlights != roundHighlights {
+            useRoundHighlights = roundHighlights
         }
-        if abs(droppySmallSurfaceFrostAmount - nextFrost) > 0.005 {
-            droppySmallSurfaceFrostAmount = nextFrost
+
+        let skip10 = Self.readDroppyBoolPreference(Self.droppySkipSecondsPrefKey, default: false)
+        if skipTenSeconds != skip10 {
+            skipTenSeconds = skip10
+        }
+
+        let motionArt = Self.readDroppyBoolPreference(Self.droppyMotionArtworkPrefKey, default: true)
+        let motionArtChanged = animatedAlbumArtEnabled != motionArt || controller.song.animatedArtworkEnabled != motionArt
+        if animatedAlbumArtEnabled != motionArt {
+            animatedAlbumArtEnabled = motionArt
+        }
+        if controller.song.animatedArtworkEnabled != motionArt {
+            controller.song.animatedArtworkEnabled = motionArt
+        }
+        if motionArtChanged {
+            controller.animatedArtworkPreferenceDidChange(enabled: motionArt)
+        }
+
+        let wordByWord = Self.readDroppyBoolPreference(Self.droppyWordByWordPrefKey, default: true)
+        if wordByWordLyrics != wordByWord {
+            wordByWordLyrics = wordByWord
+        }
+        if controller.song.wordByWordEnabled != wordByWord {
+            controller.song.wordByWordEnabled = wordByWord
+        }
+
+        let liveAudio = Self.readDroppyBoolPreference(Self.droppyLiveAudioVisualizerPrefKey, default: true)
+        if liveAudioVisualizer != liveAudio {
+            liveAudioVisualizer = liveAudio
+        }
+        if controller.song.liveAudioVisualizerEnabled != liveAudio {
+            controller.song.liveAudioVisualizerEnabled = liveAudio
+        }
+
+        let automix = Self.readDroppyBoolPreference(Self.droppyAppleMusicAutomixPrefKey, default: true)
+        let automixChanged = appleMusicAutomixEnabled != automix || controller.song.appleMusicAutomixEnabled != automix
+        if appleMusicAutomixEnabled != automix {
+            appleMusicAutomixEnabled = automix
+        }
+        if controller.song.appleMusicAutomixEnabled != automix {
+            controller.song.appleMusicAutomixEnabled = automix
+        }
+        if automixChanged {
+            controller.automixPreferenceDidChange()
         }
     }
 
-    private static func readDroppyBoolPreference(_ key: CFString, default fallback: Bool) -> Bool {
+    private static func readDroppyBoolPreference(_ key: CFString, default defaultValue: Bool) -> Bool {
         guard let raw = CFPreferencesCopyAppValue(key, kCFPreferencesCurrentApplication) else {
-            return fallback
+            return defaultValue
         }
-        return (raw as? NSNumber)?.boolValue ?? fallback
-    }
-
-    private static func readDroppyDoublePreference(_ key: CFString, default fallback: Double) -> Double {
-        guard let raw = CFPreferencesCopyAppValue(key, kCFPreferencesCurrentApplication) else {
-            return fallback
-        }
-        return (raw as? NSNumber)?.doubleValue ?? fallback
+        return (raw as? NSNumber)?.boolValue ?? defaultValue
     }
 
     var lyricFontWeight: LyricFontWeightOption {
@@ -854,55 +891,100 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
         )
     }
 
+    @MainActor
+    private enum MiniPlayerSideSlot {
+        case left
+        case right
+        case leftAlt
+        case rightAlt
+
+        var preferenceKey: String {
+            switch self {
+            case .left: BetterLyricsDroplet.miniPlayerLeftActionPrefKey
+            case .right: BetterLyricsDroplet.miniPlayerRightActionPrefKey
+            case .leftAlt: BetterLyricsDroplet.miniPlayerLeftAltActionPrefKey
+            case .rightAlt: BetterLyricsDroplet.miniPlayerRightAltActionPrefKey
+            }
+        }
+
+        var defaultAction: MiniPlayerSideAction {
+            switch self {
+            case .left: .favorite
+            case .right: .lyrics
+            case .leftAlt: .upNext
+            case .rightAlt: .none
+            }
+        }
+
+        /// Checks the sibling slot in the same row first (left ↔ right), then the same side's
+        /// alternate/primary slot, then the remaining slot.
+        var swapSearchOrder: [MiniPlayerSideSlot] {
+            switch self {
+            case .left: [.right, .leftAlt, .rightAlt]
+            case .right: [.left, .rightAlt, .leftAlt]
+            case .leftAlt: [.rightAlt, .left, .right]
+            case .rightAlt: [.leftAlt, .right, .left]
+            }
+        }
+    }
+
+    private func miniPlayerSideAction(for slot: MiniPlayerSideSlot) -> MiniPlayerSideAction {
+        let raw = host?.preferences.value(forKey: slot.preferenceKey, default: slot.defaultAction.rawValue)
+            ?? slot.defaultAction.rawValue
+        return MiniPlayerSideAction(rawValue: raw) ?? slot.defaultAction
+    }
+
+    private func setMiniPlayerSideAction(_ newAction: MiniPlayerSideAction, for slot: MiniPlayerSideSlot) {
+        let oldAction = miniPlayerSideAction(for: slot)
+        guard newAction != oldAction else { return }
+        if newAction != .none,
+           let conflictingSlot = slot.swapSearchOrder.first(where: { miniPlayerSideAction(for: $0) == newAction }) {
+            host?.preferences.setValue(oldAction.rawValue, forKey: conflictingSlot.preferenceKey)
+        }
+        host?.preferences.setValue(newAction.rawValue, forKey: slot.preferenceKey)
+    }
+
     var miniPlayerLeftAction: MiniPlayerSideAction {
-        let raw = host?.preferences.value(forKey: Self.miniPlayerLeftActionPrefKey, default: MiniPlayerSideAction.favorite.rawValue)
-            ?? MiniPlayerSideAction.favorite.rawValue
-        return MiniPlayerSideAction(rawValue: raw) ?? .favorite
+        miniPlayerSideAction(for: .left)
     }
 
     var miniPlayerLeftActionBinding: Binding<MiniPlayerSideAction> {
         Binding(
             get: { self.miniPlayerLeftAction },
-            set: { self.host?.preferences.setValue($0.rawValue, forKey: Self.miniPlayerLeftActionPrefKey) }
+            set: { self.setMiniPlayerSideAction($0, for: .left) }
         )
     }
 
     var miniPlayerLeftAltAction: MiniPlayerSideAction {
-        let raw = host?.preferences.value(forKey: Self.miniPlayerLeftAltActionPrefKey, default: MiniPlayerSideAction.upNext.rawValue)
-            ?? MiniPlayerSideAction.upNext.rawValue
-        return MiniPlayerSideAction(rawValue: raw) ?? .upNext
+        miniPlayerSideAction(for: .leftAlt)
     }
 
     var miniPlayerLeftAltActionBinding: Binding<MiniPlayerSideAction> {
         Binding(
             get: { self.miniPlayerLeftAltAction },
-            set: { self.host?.preferences.setValue($0.rawValue, forKey: Self.miniPlayerLeftAltActionPrefKey) }
+            set: { self.setMiniPlayerSideAction($0, for: .leftAlt) }
         )
     }
 
     var miniPlayerRightAction: MiniPlayerSideAction {
-        let raw = host?.preferences.value(forKey: Self.miniPlayerRightActionPrefKey, default: MiniPlayerSideAction.lyrics.rawValue)
-            ?? MiniPlayerSideAction.lyrics.rawValue
-        return MiniPlayerSideAction(rawValue: raw) ?? .lyrics
+        miniPlayerSideAction(for: .right)
     }
 
     var miniPlayerRightActionBinding: Binding<MiniPlayerSideAction> {
         Binding(
             get: { self.miniPlayerRightAction },
-            set: { self.host?.preferences.setValue($0.rawValue, forKey: Self.miniPlayerRightActionPrefKey) }
+            set: { self.setMiniPlayerSideAction($0, for: .right) }
         )
     }
 
     var miniPlayerRightAltAction: MiniPlayerSideAction {
-        let raw = host?.preferences.value(forKey: Self.miniPlayerRightAltActionPrefKey, default: MiniPlayerSideAction.none.rawValue)
-            ?? MiniPlayerSideAction.none.rawValue
-        return MiniPlayerSideAction(rawValue: raw) ?? .none
+        miniPlayerSideAction(for: .rightAlt)
     }
 
     var miniPlayerRightAltActionBinding: Binding<MiniPlayerSideAction> {
         Binding(
             get: { self.miniPlayerRightAltAction },
-            set: { self.host?.preferences.setValue($0.rawValue, forKey: Self.miniPlayerRightAltActionPrefKey) }
+            set: { self.setMiniPlayerSideAction($0, for: .rightAlt) }
         )
     }
 
@@ -968,7 +1050,7 @@ extension BetterLyricsDroplet: SettingsPaneProviding {
             SettingsSearchEntry(title: "Pop-out lyrics", keywords: ["pop out", "window", "size", "font", "float", "always on top", "shortcut"]),
             SettingsSearchEntry(title: "Mini player", keywords: ["window", "scale", "size", "lyrics", "font", "float", "always on top", "shortcut"]),
             SettingsSearchEntry(title: "Mini player background", keywords: ["saturation", "darkness", "color", "rim", "highlight", "waveform"]),
-            SettingsSearchEntry(title: "Mini player buttons", keywords: ["controls", "side", "option", "favorite", "up next", "shuffle", "repeat"]),
+            SettingsSearchEntry(title: "Mini player buttons", keywords: ["controls", "side", "option", "favorite", "up next", "translate", "shuffle", "repeat"]),
             SettingsSearchEntry(title: "Low power", keywords: ["battery", "energy", "waveform", "glow", "animation", "line sync"]),
             SettingsSearchEntry(title: "Sources", keywords: ["apple music", "spotify", "kaset", "kasetplus", "automation", "access", "active player"]),
             SettingsSearchEntry(title: "Reload lyrics", keywords: ["sources", "refresh", "retry", "cache"]),

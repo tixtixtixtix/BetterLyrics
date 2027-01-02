@@ -94,12 +94,10 @@ public enum MiniPlayerSideAction: String, CaseIterable, Codable, Hashable, Senda
     case favorite
     case upNext
     case lyrics
+    case translate
     case shuffle
     case repeatMode
     case popOutLyrics
-    case seekBackward
-    case seekForward
-    case openPlayer
     case none
 
     public var id: String { rawValue }
@@ -109,12 +107,10 @@ public enum MiniPlayerSideAction: String, CaseIterable, Codable, Hashable, Senda
         case .favorite: return "Favorite / Like"
         case .upNext: return "Up Next"
         case .lyrics: return "Lyrics"
+        case .translate: return "Translate"
         case .shuffle: return "Shuffle"
         case .repeatMode: return "Repeat"
         case .popOutLyrics: return "Pop-out lyrics"
-        case .seekBackward: return "Back 15 seconds"
-        case .seekForward: return "Forward 15 seconds"
-        case .openPlayer: return "Open music app"
         case .none: return "None"
         }
     }
@@ -124,12 +120,10 @@ public enum MiniPlayerSideAction: String, CaseIterable, Codable, Hashable, Senda
         case .favorite: return "star.fill"
         case .upNext: return "list.bullet"
         case .lyrics: return "quote.bubble"
+        case .translate: return "translate"
         case .shuffle: return "shuffle"
         case .repeatMode: return "repeat"
         case .popOutLyrics: return "macwindow"
-        case .seekBackward: return "gobackward.15"
-        case .seekForward: return "goforward.15"
-        case .openPlayer: return "arrow.up.forward.app"
         case .none: return "minus.circle"
         }
     }
@@ -279,8 +273,8 @@ public struct LyricWordWaveConfig: Equatable, Sendable {
 }
 
 /// Isolated playback and lyrics state model.
-/// High-frequency clock properties (`position`, `moment`) are `@ObservationIgnored` so 60–120 fps
-/// `TimelineView` renders read them without triggering SwiftUI view-tree invalidations.
+/// Clock anchors (`position`, `moment`) are `@ObservationIgnored` so sampling the
+/// playback position does not invalidate the rest of the player.
 @MainActor
 @Observable
 public final class LyricsPlaybackModel {
@@ -332,6 +326,19 @@ public final class LyricsPlaybackModel {
     public var wordWaveConfig = LyricWordWaveConfig()
     var lowPowerOptions: Set<LowPowerOption> = []
 
+    /// Mirrors Droppy's "Moving album art" setting (`liquidPlayerMotionArtwork`).
+    public var animatedArtworkEnabled = true
+    /// Mirrors Droppy's "Word-by-word lyrics" setting (`wordByWordLyrics`).
+    public var wordByWordEnabled = true
+    /// Mirrors Droppy's "React to live audio" setting (`liveAudioVisualizer`).
+    public var liveAudioVisualizerEnabled = true
+    /// Mirrors Droppy's "Apple Music Automix animation" setting (`enableAppleMusicAutomixIndicator`).
+    public var appleMusicAutomixEnabled = true
+
+    var usesPresetWaveform: Bool {
+        !liveAudioVisualizerEnabled || lowPowerOptions.contains(.presetWaveform)
+    }
+
     var renderedWordWaveConfig: LyricWordWaveConfig {
         var config = wordWaveConfig
         if lowPowerOptions.contains(.noLyricGlow) { config.glowIntensity = 0 }
@@ -341,7 +348,7 @@ public final class LyricsPlaybackModel {
     public var permissionDeniedSources: Set<MediaSourceApp> = []
 
     /// Monotonic counter incremented whenever `lyrics` changes (avoids string-key hashing on hot paths).
-    @ObservationIgnored public private(set) var lyricsRevision = 0
+    public private(set) var lyricsRevision = 0
 
     /// Monotonic counter incremented whenever `translations` changes so layout updates without wiping lyrics.
     @ObservationIgnored public private(set) var translationRevision = 0

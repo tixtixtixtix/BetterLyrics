@@ -25,6 +25,12 @@ final class LiveAudioSpectrumTap: @unchecked Sendable {
     private var levels = SIMD8<Float>.zero
     private var lastAudioTimestamp: CFTimeInterval = 0
 
+    // Only signal the main queue when a resting waveform needs waking. The
+    // audio callback never touches views, allocates closures or waits on main.
+    private let audioWake = DispatchSource.makeUserDataAddSource(queue: .main)
+    private var wakeArmed = false
+    @MainActor private var waiters: [UUID: @MainActor () -> Void] = [:]
+
     // CoreAudio handles (mutated only under `audioQueue`)
     private var tapID: AudioObjectID = kAudioObjectUnknown
     private var aggregateDeviceID: AudioObjectID = kAudioObjectUnknown
@@ -74,9 +80,14 @@ final class LiveAudioSpectrumTap: @unchecked Sendable {
         vDSP_hann_window(&hannWindow, vDSP_Length(fftSize), Int32(vDSP_HANN_NORM))
         fftSetup = vDSP_create_fftsetup(log2n, FFTRadix(kFFTRadix2))
         updateBandBins()
+        audioWake.setEventHandler { [weak self] in
+            MainActor.assumeIsolated { self?.wakeRestingWaveforms() }
+        }
+        audioWake.activate()
     }
 
     deinit {
+        audioWake.cancel()
         if let fftSetup {
             vDSP_destroy_fftsetup(fftSetup)
         }
@@ -134,6 +145,30 @@ final class LiveAudioSpectrumTap: @unchecked Sendable {
         defer { stateLock.unlock() }
         guard !tapUnavailable, CFAbsoluteTimeGetCurrent() - lastAudioTimestamp < 0.15 else { return .zero }
         return levels
+    }
+
+    /// Atomically recheck silence and arm the next nonzero frame so an onset
+    /// between the last snapshot and pausing the display link cannot be lost.
+    @MainActor
+    func waitIfSilent(token: UUID, resume: @escaping @MainActor () -> Void) -> Bool {
+        stateLock.lock()
+        let silent = levels == .zero || tapUnavailable || CFAbsoluteTimeGetCurrent() - lastAudioTimestamp >= 0.15
+        if silent { wakeArmed = true }
+        stateLock.unlock()
+        if silent { waiters[token] = resume }
+        return silent
+    }
+
+    @MainActor
+    func cancelWait(token: UUID) {
+        waiters.removeValue(forKey: token)
+    }
+
+    @MainActor
+    private func wakeRestingWaveforms() {
+        let pending = waiters.values
+        waiters = [:]
+        for resume in pending { resume() }
     }
 
     // MARK: - CoreAudio Process Tap Lifecycle (always runs on `audioQueue`)
@@ -440,6 +475,9 @@ final class LiveAudioSpectrumTap: @unchecked Sendable {
         stateLock.lock()
         levels = nextLevels
         lastAudioTimestamp = now
+        let wake = wakeArmed && nextLevels != .zero
+        if wake { wakeArmed = false }
         stateLock.unlock()
+        if wake { audioWake.add(data: 1) }
     }
 }

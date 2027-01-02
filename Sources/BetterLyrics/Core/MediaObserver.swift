@@ -1192,11 +1192,26 @@ public final class LyricsController {
 
     public func openActivePlayerApp() {
         guard let source = song.sourceApp else { return }
+        let workspace = NSWorkspace.shared
         for bundleID in source.bundleIdentifiers {
             let apps = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
                 .filter { !$0.isTerminated }
             if let app = apps.first(where: { $0.activationPolicy != .prohibited }) ?? apps.first {
-                app.activate()
+                if let url = app.bundleURL {
+                    let config = NSWorkspace.OpenConfiguration()
+                    config.activates = true
+                    workspace.openApplication(at: url, configuration: config)
+                } else {
+                    app.activate()
+                }
+                return
+            }
+        }
+        for bundleID in source.bundleIdentifiers {
+            if let url = workspace.urlForApplication(withBundleIdentifier: bundleID) {
+                let config = NSWorkspace.OpenConfiguration()
+                config.activates = true
+                workspace.openApplication(at: url, configuration: config)
                 return
             }
         }
@@ -1527,11 +1542,20 @@ public final class LyricsController {
         if song.isAutoMixing { song.isAutoMixing = false }
     }
 
+    func automixPreferenceDidChange() {
+        updateTransitionIcon()
+    }
+
+    func animatedArtworkPreferenceDidChange(enabled: Bool) {
+        guard enabled, !artworkConsumerTokens.isEmpty, song.hasTrack, song.artworkVideoURL == nil else { return }
+        syncArtworkAndExtrasForCurrentSong(artworkURLString: lastArtworkURLString, force: true)
+    }
+
     /// Music doesn't report its mix state. Use its playback clock for the outgoing cue,
     /// and carry the cue across a likely automatic handoff without restarting the animation.
     private func handleTrackHandoff(to next: MediaSnapshot) {
         let now = Date.now
-        if !artworkConsumerTokens.isEmpty, song.hasTrack, song.isPlaying, next.isPlaying,
+        if song.appleMusicAutomixEnabled, !artworkConsumerTokens.isEmpty, song.hasTrack, song.isPlaying, next.isPlaying,
            song.sourceApp == .music, next.source == .music,
            song.length >= 25, song.length - song.position(at: now) <= 18,
            (0...20).contains(next.elapsed),
@@ -1543,7 +1567,7 @@ public final class LyricsController {
     }
 
     private func updateTransitionIcon() {
-        guard !artworkConsumerTokens.isEmpty, song.hasTrack, song.isPlaying, song.sourceApp == .music else {
+        guard song.appleMusicAutomixEnabled, !artworkConsumerTokens.isEmpty, song.hasTrack, song.isPlaying, song.sourceApp == .music else {
             clearTransitionIcon()
             return
         }
@@ -2200,9 +2224,15 @@ public final class LyricsController {
         let album = song.album
         let pid = Self.runningPID(for: source)
         let directURL = artworkURLString.flatMap { URL(string: $0) }
+        let includeMotionArtwork = song.animatedArtworkEnabled
 
         artworkTask = Task { [weak self] in
-            async let enrichmentTask = TrackMediaExtras.fetchEnrichment(title: title, artist: artist, album: album)
+            async let enrichmentTask = TrackMediaExtras.fetchEnrichment(
+                title: title,
+                artist: artist,
+                album: album,
+                includeMotionArtwork: includeMotionArtwork
+            )
 
             var resolved: TrackMediaExtras.ResolvedArtwork?
             if let directURL {

@@ -288,7 +288,7 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
     private var gestureCanvasRect: NSRect = .zero
     private var gestureVelocity: CGFloat = 0
     private var gestureLastTimestamp: TimeInterval = 0
-    private var gestureStartedWithLyrics = false
+    private var gestureStartedOverlaySubmode: MiniPlayerExpandedSubmode?
 
     var isOpen: Bool { isUserEnabled }
 
@@ -660,18 +660,14 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
             toggleUpNext()
         case .lyrics:
             toggleLyrics()
+        case .translate:
+            droplet?.translationsEnabledBinding.wrappedValue.toggle()
         case .shuffle:
             droplet?.controller.toggleShuffle()
         case .repeatMode:
             droplet?.controller.cycleRepeat()
         case .popOutLyrics:
             droplet?.togglePopOutWindow()
-        case .seekBackward:
-            droplet?.controller.seekRelative(by: -15)
-        case .seekForward:
-            droplet?.controller.seekRelative(by: 15)
-        case .openPlayer:
-            droplet?.controller.openActivePlayerApp()
         case .none:
             break
         }
@@ -796,6 +792,10 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         let newActualTopY = unionCardRect.maxY - newCardRect.maxY
         let newExtraOffsetY = newActualTopY - newNaturalTopY
 
+        let enteringOverlayFromSmall = (presentationState.morphLevel <= 1.01) && (nextTier == .expanded) && (expandedSubmode != .artwork)
+        let leavingOverlayToSmall = (presentationState.morphLevel > 1.01) && (nextTier != .expanded) && (presentationState.expandedOverlayProgress > 0.5)
+        let enteringHeroFromSmall = (presentationState.morphLevel <= 1.01) && (nextTier == .expanded) && (expandedSubmode == .artwork)
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         var noAnim = Transaction()
@@ -805,6 +805,16 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
             presentationState.verticalAnchor = anchor
             presentationState.horizontalAnchor = hAnchor
             presentationState.cardExtraOffsetY = oldExtraOffsetY
+            if enteringOverlayFromSmall {
+                // Pre-stage overlay mode while `t12 == 0` so the album cover stays compact and moves
+                // straight into place instead of growing toward Hero and shrinking back mid-transition.
+                presentationState.expandedSubmode = expandedSubmode
+                presentationState.expandedOverlayProgress = 1.0
+            } else if enteringHeroFromSmall {
+                // Ensure a normal expand from Compact/Mini always starts with `s == 0` for the Hero grow.
+                presentationState.expandedSubmode = .artwork
+                presentationState.expandedOverlayProgress = 0.0
+            }
         }
         let unionWinRect = windowRect(forCardRect: unionCardRect)
         if win.frame != unionWinRect {
@@ -820,11 +830,13 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
             presentationState.isCompactLyricsEnabled = compactLyrics
             presentationState.compactLyricsProgress = compactLyrics ? 1.0 : 0.0
             presentationState.compactLyricsAbove = compactLyricsAbove
-            presentationState.expandedSubmode = expandedSubmode
-            presentationState.expandedOverlayProgress = (nextTier == .expanded && expandedSubmode != .artwork) ? 1.0 : 0.0
+            if !leavingOverlayToSmall {
+                presentationState.expandedSubmode = expandedSubmode
+                presentationState.expandedOverlayProgress = (nextTier == .expanded && expandedSubmode != .artwork) ? 1.0 : 0.0
+            }
             presentationState.cardExtraOffsetY = newExtraOffsetY
         }
-        persistMode()
+        persistMode(overrideSubmode: nextTier == .expanded ? expandedSubmode : .artwork)
         schedulePersistCardFrame(newCardRect)
 
         let trim = DispatchWorkItem { [weak self] in
@@ -847,6 +859,10 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         withTransaction(noAnim) {
             presentationState.canvasSize = targetCard.size
             presentationState.cardExtraOffsetY = 0
+            if presentationState.sizeTier != .expanded {
+                presentationState.expandedSubmode = .artwork
+                presentationState.expandedOverlayProgress = 0.0
+            }
         }
         let finalWinRect = windowRect(forCardRect: targetCard)
         if win.frame != finalWinRect {
@@ -962,6 +978,11 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         let initialActualTopY = fullCanvasRect.maxY - cardNow.maxY
         let initialExtraOffsetY = initialActualTopY - initialNaturalTopY
 
+        let startedInOverlay = presentationState.morphLevel > 1.05
+            && presentationState.expandedOverlayProgress > 0.5
+            && presentationState.expandedSubmode != .artwork
+        let startedOverlaySubmode: MiniPlayerExpandedSubmode? = startedInOverlay ? presentationState.expandedSubmode : nil
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         var noAnim = Transaction()
@@ -971,6 +992,11 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
             presentationState.verticalAnchor = vAnchor
             presentationState.horizontalAnchor = hAnchor
             presentationState.cardExtraOffsetY = initialExtraOffsetY
+            if startedOverlaySubmode == nil && presentationState.morphLevel <= 1.05 {
+                // Starting a fresh gesture from Mini/Compact always uses normal Hero artwork growth.
+                presentationState.expandedSubmode = .artwork
+                presentationState.expandedOverlayProgress = 0.0
+            }
         }
         let fullWinRect = windowRect(forCardRect: fullCanvasRect)
         if win.frame != fullWinRect {
@@ -984,8 +1010,7 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         gestureCanvasRect = fullCanvasRect
         gestureVelocity = 0
         gestureLastTimestamp = timestamp
-        gestureStartedWithLyrics = (presentationState.sizeTier == .compact && presentationState.isCompactLyricsEnabled)
-            || (presentationState.sizeTier == .expanded && presentationState.expandedSubmode == .lyrics)
+        gestureStartedOverlaySubmode = startedOverlaySubmode
         pendingTargetCardRect = nil
     }
 
@@ -1016,14 +1041,13 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         withTransaction(live) {
             presentationState.morphLevel = next
             presentationState.compactLyricsProgress = 0
-            if gestureStartedWithLyrics {
-                let eProg = max(0, min(1, (next - 1.15) / 0.85))
-                presentationState.expandedOverlayProgress = eProg
-                if next > 1.25 {
-                    presentationState.expandedSubmode = .lyrics
-                }
-            } else if presentationState.expandedOverlayProgress > 0 && next < 1.95 {
-                presentationState.expandedOverlayProgress = max(0, min(1, (next - 1.2) / 0.8))
+            if let overlaySubmode = gestureStartedOverlaySubmode {
+                // Keep `expandedOverlayProgress` pinned at `1.0` while collapsing/re-expanding
+                // lyrics or Up Next so the album cover moves straight into place without ballooning.
+                presentationState.expandedSubmode = overlaySubmode
+                presentationState.expandedOverlayProgress = 1.0
+            } else {
+                presentationState.expandedOverlayProgress = 0.0
             }
         }
     }
@@ -1042,6 +1066,8 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         gestureIdleFinishItem = nil
         guard isInteractiveGestureActive, window != nil else { return }
         isInteractiveGestureActive = false
+        let startedOverlaySubmode = gestureStartedOverlaySubmode
+        gestureStartedOverlaySubmode = nil
 
         let cur = presentationState.morphLevel
         let vel = gestureVelocity
@@ -1061,7 +1087,7 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         let keepCompactLyrics = false
         let nextSubmode: MiniPlayerExpandedSubmode = {
             guard nextTier == .expanded else { return .artwork }
-            if gestureStartedWithLyrics { return .lyrics }
+            if let startedOverlaySubmode { return startedOverlaySubmode }
             return presentationState.expandedSubmode
         }()
 
@@ -1095,17 +1121,20 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         let finalCardRect = NSRect(x: gestureCanvasRect.minX, y: targetY, width: finalSize.width, height: finalSize.height)
         pendingTargetCardRect = finalCardRect
 
+        let collapsingFromOverlay = (nextTier != .expanded) && (startedOverlaySubmode != nil)
         withAnimation(finishAnimation) {
             presentationState.sizeTier = nextTier
             presentationState.morphLevel = targetLevel
             presentationState.isCompactLyricsEnabled = keepCompactLyrics
             presentationState.compactLyricsProgress = keepCompactLyrics ? 1.0 : 0.0
             presentationState.compactLyricsAbove = (gestureAnchor != .top)
-            presentationState.expandedSubmode = nextSubmode
-            presentationState.expandedOverlayProgress = (nextTier == .expanded && nextSubmode != .artwork) ? 1.0 : 0.0
+            if !collapsingFromOverlay {
+                presentationState.expandedSubmode = nextSubmode
+                presentationState.expandedOverlayProgress = (nextTier == .expanded && nextSubmode != .artwork) ? 1.0 : 0.0
+            }
             presentationState.cardExtraOffsetY = 0
         }
-        persistMode()
+        persistMode(overrideSubmode: nextTier == .expanded ? nextSubmode : .artwork)
         schedulePersistCardFrame(finalCardRect)
 
         let trimDelay = wasRubberBanded ? 0.75 : 0.85
@@ -1874,11 +1903,11 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         droplet?.host?.preferences.setValue(saved, forKey: Self.framePrefKey)
     }
 
-    private func persistMode() {
+    private func persistMode(overrideSubmode: MiniPlayerExpandedSubmode? = nil) {
         let saved = SavedMode(
             tier: presentationState.sizeTier,
             compactLyrics: presentationState.isCompactLyricsEnabled,
-            submode: presentationState.expandedSubmode
+            submode: overrideSubmode ?? presentationState.expandedSubmode
         )
         droplet?.host?.preferences.setValue(saved, forKey: Self.modePrefKey)
     }
@@ -1929,7 +1958,7 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
 // MARK: - Continuous 1:1 Morphing Unified Scene (Apple HIG Concentricity + Exact Alignment)
 
 struct MiniPlayerRootView: View {
-    @ObservedObject var droplet: BetterLyricsDroplet
+    let droplet: BetterLyricsDroplet
     let presentation: MiniPlayerPresentationState
     let browseState: LyricsBrowseState
     let interactionFeedback: LyricsInteractionFeedback
@@ -1938,6 +1967,7 @@ struct MiniPlayerRootView: View {
     @State private var isCardHovered = false
     @State private var isMiniWaveformHovered = false
     @State private var isMiniPausePressed = false
+    @State private var isArtworkPressed = false
 
     var body: some View {
         let pad = controller != nil ? MiniPlayerWindowController.shadowPad : 0
@@ -1958,7 +1988,8 @@ struct MiniPlayerRootView: View {
             controller: controller,
             isCardHovered: $isCardHovered,
             isMiniWaveformHovered: $isMiniWaveformHovered,
-            isMiniPausePressed: $isMiniPausePressed
+            isMiniPausePressed: $isMiniPausePressed,
+            isArtworkPressed: $isArtworkPressed
         )
         .opacity(collapsed ? 0.0 : 1.0)
         .allowsHitTesting(!collapsed && !presentation.isStashAnimating)
@@ -1966,13 +1997,7 @@ struct MiniPlayerRootView: View {
                alignment: edge == nil ? presentation.verticalAnchor.swiftUIAlignment : alignment)
         .overlay(alignment: edge == .left ? .trailing : .leading) {
             if let edge {
-                MiniPlayerStashPill(
-                    song: droplet.controller.song,
-                    presentation: presentation,
-                    edge: edge,
-                    frostAmount: droplet.droppySmallSurfaceFrostAmount,
-                    usesDarkSurface: droplet.droppyPanelUsesDarkSurface
-                )
+                MiniPlayerStashPill(song: droplet.controller.song, presentation: presentation, edge: edge)
                     .opacity(min(1, presentation.stashProgress * 1.8))
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
@@ -2006,6 +2031,7 @@ private struct MiniPlayerMorphStage: View, Animatable {
     @Binding var isCardHovered: Bool
     @Binding var isMiniWaveformHovered: Bool
     @Binding var isMiniPausePressed: Bool
+    @Binding var isArtworkPressed: Bool
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -2064,9 +2090,7 @@ private struct MiniPlayerMorphStage: View, Animatable {
             .scaleEffect(x: scaleX, y: scaleY, anchor: presentation.anchorUnitPoint)
     }
 
-    private var compactTimelineNeedsDarkInk: Bool {
-        !droplet.droppyPanelUsesDarkSurface && colorScheme == .light && song.isAccentVeryLight
-    }
+    private var compactTimelineNeedsDarkInk: Bool { colorScheme == .light && song.isAccentVeryLight }
     private var darkTimelineInk: Color { MiniPlayerStashPill.darkTimelineInk }
     private var compactTimelineInk: Color { compactTimelineNeedsDarkInk ? darkTimelineInk : song.artworkAccentColor }
 }
@@ -2074,7 +2098,7 @@ private struct MiniPlayerMorphStage: View, Animatable {
 /// Keep the catcher mounted through the entire press. Only the picture behind
 /// it switches between the small resting pill and the shared player/pill stage.
 private struct MiniPlayerDockedView: View {
-    @ObservedObject var droplet: BetterLyricsDroplet
+    let droplet: BetterLyricsDroplet
     let presentation: MiniPlayerPresentationState
     let edge: PopOutStashEdge
     let controller: MiniPlayerWindowController
@@ -2089,13 +2113,7 @@ private struct MiniPlayerDockedView: View {
                 MiniPlayerRootView(droplet: droplet, presentation: presentation, browseState: browseState,
                                    interactionFeedback: interactionFeedback, controller: nil)
             } else {
-                MiniPlayerStashPill(
-                    song: droplet.controller.song,
-                    presentation: presentation,
-                    edge: edge,
-                    frostAmount: droplet.droppySmallSurfaceFrostAmount,
-                    usesDarkSurface: droplet.droppyPanelUsesDarkSurface
-                )
+                MiniPlayerStashPill(song: droplet.controller.song, presentation: presentation, edge: edge)
             }
         }
         .overlay(alignment: side == .left ? .trailing : .leading) {
@@ -2111,72 +2129,20 @@ private struct MiniPlayerDockedView: View {
     }
 }
 
-/// Passive behind-window `.popover` frost material kept active in non-activating panels.
-/// Matches Droppy's `LiquidGlassFrostVeil` so small glass surfaces (Mini & Stash bar, where macOS
-/// Liquid Glass switches from large-panel frost to clear pill lensing) match Compact's frost level.
-private final class MiniPlayerFrostMaterialNSView: NSVisualEffectView {
-    override var mouseDownCanMoveWindow: Bool { false }
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-}
-
-private struct MiniPlayerFrostMaterialView: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = MiniPlayerFrostMaterialNSView(frame: .zero)
-        view.material = .popover
-        view.blendingMode = .behindWindow
-        view.state = .active
-        return view
-    }
-
-    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSVisualEffectView, context: Context) -> CGSize? {
-        CGSize(
-            width: proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? 0,
-            height: proposal.height.flatMap { $0.isFinite ? $0 : nil } ?? 0
-        )
-    }
-
-    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
-        if nsView.material != .popover { nsView.material = .popover }
-        if nsView.blendingMode != .behindWindow { nsView.blendingMode = .behindWindow }
-        if nsView.state != .active { nsView.state = .active }
-    }
-}
-
 /// WindowServer can pass clicks through glass pixels before AppKit hit testing
 /// runs. Keep a nearly transparent backing inside the caller's rounded clip,
 /// leaving the shadow padding and unused part of the pill slot click-through.
-private struct MiniPlayerPanelSurface<S: InsettableShape>: View {
-    @Environment(\.colorScheme) private var colorScheme
+private struct MiniPlayerPanelSurface<S: Shape>: View {
     let cornerRadius: CGFloat
     let shape: S
     var clipsHostSurface = false
-    var frostAmount: Double = 0.0
 
     var body: some View {
-        let frost = min(1.0, max(0.0, frostAmount))
         Group {
             if clipsHostSurface {
                 DroppyPanelSurface(cornerRadius: cornerRadius).clipShape(shape)
             } else {
                 DroppyPanelSurface(cornerRadius: cornerRadius)
-            }
-        }
-        .overlay {
-            if frost > 0.01 {
-                MiniPlayerFrostMaterialView()
-                    .clipShape(shape)
-                    .opacity(frost)
-                    .allowsHitTesting(false)
-            }
-        }
-        .overlay {
-            if frost > 0.01 {
-                shape
-                    .strokeBorder(
-                        Color.white.opacity((colorScheme == .dark ? 0.16 : 0.36) * frost),
-                        lineWidth: 0.75
-                    )
-                    .allowsHitTesting(false)
             }
         }
         .overlay { shape.fill(Color.black.opacity(0.01)) }
@@ -2188,19 +2154,17 @@ private struct MiniPlayerStashPill: View {
     let song: LyricsPlaybackModel
     let presentation: MiniPlayerPresentationState
     let edge: PopOutStashEdge
-    var frostAmount: Double = 0.0
-    var usesDarkSurface: Bool = false
 
     static let darkTimelineInk = Color(red: 0.28, green: 0.28, blue: 0.31).opacity(0.87)
     private var compactTimelineInk: Color {
-        !usesDarkSurface && colorScheme == .light && song.isAccentVeryLight ? Self.darkTimelineInk : song.artworkAccentColor
+        colorScheme == .light && song.isAccentVeryLight ? Self.darkTimelineInk : song.artworkAccentColor
     }
 
     var body: some View {
         let layout = MiniPlayerStashLayout(scale: presentation.stashTabScale)
         let showsArrow = presentation.isHoveringStashTab
         let visibleWidth = showsArrow ? layout.width : layout.compactWidth
-        let foreground: Color = (usesDarkSurface || colorScheme == .dark) ? .white : .black
+        let foreground: Color = colorScheme == .dark ? .white : .black
         let mirrored = edge == .right
         let alignment: Alignment = mirrored ? .trailing : .leading
         let scale = layout.scale
@@ -2246,12 +2210,7 @@ private struct MiniPlayerStashPill: View {
         return content
             .clipShape(shape)
             .background {
-                MiniPlayerPanelSurface(
-                    cornerRadius: innerRadius,
-                    shape: shape,
-                    clipsHostSurface: true,
-                    frostAmount: frostAmount
-                )
+                MiniPlayerPanelSurface(cornerRadius: screenRadius, shape: shape, clipsHostSurface: true)
             }
             .frame(width: layout.width, height: layout.height, alignment: alignment)
             .animation(LyricsMotion.isReduced ? .easeOut(duration: 0.12) : .smooth(duration: 0.22), value: showsArrow)
@@ -2259,7 +2218,7 @@ private struct MiniPlayerStashPill: View {
 
     private func stashWaveform(scale: CGFloat) -> some View {
         Group {
-            if song.lowPowerOptions.contains(.presetWaveform) {
+            if song.usesPresetWaveform {
                 PresetMiniPlayerWaveform(isPlaying: song.isPlaying, ink: compactTimelineInk, scale: 1.12 * scale)
             } else {
                 LiveWaveformView(isPlaying: song.isPlaying, isActive: presentation.isSurfaceVisible && !presentation.isStashAnimating,
@@ -2325,12 +2284,8 @@ private extension MiniPlayerMorphStage {
         let isMostlyExpanded = (t12 > 0.5)
         let isMostlyMini = (t01 < 0.35)
         let submode = presentation.expandedSubmode
-        let usesDarkSurface = droplet.droppyPanelUsesDarkSurface
-        let compactOnDark = usesDarkSurface || (colorScheme == .dark)
-        // Below ~100pt height (Mini), macOS Liquid Glass switches from large-panel frost to clear
-        // small-control lensing. Crossfade Droppy's `.popover` frost veil smoothly as `t01 -> 0`
-        // so Mini matches Compact's frost while leaving Compact (`t01 == 1`) untouched.
-        let miniFrostAmount = droplet.droppySmallSurfaceFrostAmount * Double(1.0 - t01) * Double(1.0 - t12)
+        let usesDarkSurface = false
+        let compactOnDark = (colorScheme == .dark)
 
         // Apple HIG concentric cropping curve: keeps lush ~21–24pt rounded corners and clean
         // top-left inset during mid-morph, settling flush at Expanded Hero without a sharp-corner phase!
@@ -2344,7 +2299,7 @@ private extension MiniPlayerMorphStage {
         let expArtDim = lerp(cardW, 46 * sc, s)
         let expArtR = lerp(25 * sc, 11 * sc, s)
 
-        let insetCurve = pow(t12, 1.85)
+        let insetCurve = lerp(pow(t12, 1.85), t12, s)
         let cornerCurve = pow(t12, 0.55)
         let artX = lerp(m01ArtX, expArtX, insetCurve)
         let artY = lerp(m01ArtY, expArtY, insetCurve)
@@ -2465,9 +2420,10 @@ private extension MiniPlayerMorphStage {
             .zIndex(0)
 
             // Persistent Single Full-Bleed Undistorted Album Artwork (Static + Animated Cover Video)
+            let isArtworkClickable = song.hasTrack && song.sourceApp != nil && !isStashed && !(t12 > 0.5 && s < 0.5)
             ProgressiveFadeArtworkView(
                 image: song.artworkImage,
-                videoURL: song.lowPowerOptions.contains(.staticArtwork) ? nil : song.artworkVideoURL,
+                videoURL: (droplet.animatedAlbumArtEnabled && !song.lowPowerOptions.contains(.staticArtwork)) ? song.artworkVideoURL : nil,
                 isPlaying: song.isPlaying,
                 isActive: isLiveActive,
                 cornerRadius: artR,
@@ -2475,6 +2431,8 @@ private extension MiniPlayerMorphStage {
                 heroBottomFade: heroBottomFade
             )
             .frame(width: artDim, height: artDim)
+            .scaleEffect(isArtworkPressed && isArtworkClickable ? 0.93 : 1.0)
+            .animation(.spring(response: 0.22, dampingFraction: 0.72), value: isArtworkPressed)
             .shadow(color: Color.black.opacity(0.24 * Double(t12 * s)), radius: 8 * sc, y: 3 * sc)
             .offset(x: artX, y: artY)
             .allowsHitTesting(false)
@@ -2485,6 +2443,23 @@ private extension MiniPlayerMorphStage {
                 if let controller, !isStashed {
                     MiniPlayerDragCatcher(controller: controller)
                         .frame(width: cardW, height: cardH)
+                }
+
+                // Thumbnail album art click-to-open-app (Mini, Compact, Expanded Lyrics / Up Next)
+                // while forwarding drags so dragging from the cover still moves the Mini Player.
+                if isArtworkClickable {
+                    MiniPlayerArtworkActionCatcher(
+                        controller: controller,
+                        helpText: "Open \(song.sourceApp?.displayName ?? "music app")",
+                        onPressChanged: { isArtworkPressed = $0 },
+                        onClick: { droplet.controller.openActivePlayerApp() }
+                    )
+                    .frame(width: artDim, height: artDim)
+                    .offset(x: artX, y: artY)
+                    .zIndex(2)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Open \(song.sourceApp?.displayName ?? "music app")")
+                    .accessibilityAddTraits(.isButton)
                 }
 
                 // Expanded Lyric / Up Next Middle Region (Pure GPU opacity + micro-slide, synced from Frame 0!)
@@ -2548,8 +2523,9 @@ private extension MiniPlayerMorphStage {
                     let showMiniPause = isMostlyMini && (isCardHovered || isMiniWaveformHovered) && song.hasTrack && !isStashed
                     ZStack {
                         MiniPlayerActivityIndicatorView(
-                            isAutoMixing: song.isAutoMixing,
-                            usesPresetWaveform: song.lowPowerOptions.contains(.presetWaveform),
+                            isAutoMixing: song.appleMusicAutomixEnabled && song.isAutoMixing,
+                            usesPresetWaveform: song.usesPresetWaveform,
+                            reducesAutoMixMotion: song.lowPowerOptions.contains(.presetWaveform),
                             isPlaying: song.isPlaying,
                             isActive: isLiveActive,
                             ink: compactFill,
@@ -2564,10 +2540,13 @@ private extension MiniPlayerMorphStage {
                         if showMiniPause {
                             let miniHighlightBase: Color = compactOnDark ? .white : .black
                             ZStack {
-                                Circle()
-                                    .fill(miniHighlightBase.opacity(isMiniPausePressed ? 0.16 : 0.0))
-                                    .frame(width: waveBox, height: waveBox)
-                                    .scaleEffect(isMiniPausePressed ? 1.0 : 0.78)
+                                MediaControlHighlightBackground(
+                                    isCircular: droplet.useRoundHighlights,
+                                    size: waveBox,
+                                    fill: miniHighlightBase.opacity(isMiniPausePressed ? 0.16 : 0.0),
+                                    usePlusLighter: false,
+                                    isPressed: isMiniPausePressed
+                                )
 
                                 Image(systemName: song.isPlaying ? "pause.fill" : "play.fill")
                                     .font(.system(size: 16.5 * sc, weight: .bold))
@@ -2622,8 +2601,9 @@ private extension MiniPlayerMorphStage {
                     .id("meta-hero")
 
                     MiniPlayerActivityIndicatorView(
-                        isAutoMixing: song.isAutoMixing,
-                        usesPresetWaveform: song.lowPowerOptions.contains(.presetWaveform),
+                        isAutoMixing: song.appleMusicAutomixEnabled && song.isAutoMixing,
+                        usesPresetWaveform: song.usesPresetWaveform,
+                        reducesAutoMixMotion: song.lowPowerOptions.contains(.presetWaveform),
                         isPlaying: song.isPlaying,
                         isActive: isLiveActive,
                         ink: expHeroWaveformInk,
@@ -2662,8 +2642,9 @@ private extension MiniPlayerMorphStage {
                     .id("meta-sub")
 
                     MiniPlayerActivityIndicatorView(
-                        isAutoMixing: song.isAutoMixing,
-                        usesPresetWaveform: song.lowPowerOptions.contains(.presetWaveform),
+                        isAutoMixing: song.appleMusicAutomixEnabled && song.isAutoMixing,
+                        usesPresetWaveform: song.usesPresetWaveform,
+                        reducesAutoMixMotion: song.lowPowerOptions.contains(.presetWaveform),
                         isPlaying: song.isPlaying,
                         isActive: isLiveActive,
                         ink: expSubArtistInk,
@@ -2735,7 +2716,7 @@ private extension MiniPlayerMorphStage {
         .blur(radius: LyricsMotion.isReduced ? 0 : 14 * presentation.stashProgress * sc)
         .clipShape(cardShape)
         .background {
-            MiniPlayerPanelSurface(cornerRadius: radius, shape: cardShape, frostAmount: miniFrostAmount)
+            MiniPlayerPanelSurface(cornerRadius: radius, shape: cardShape)
         }
         .background {
             outerOnlyShadow(shape: cardShape, width: cardW, height: cardH, isSubtle: false)
@@ -2863,6 +2844,9 @@ private extension MiniPlayerMorphStage {
         let primaryInk: Color = useGreyOnLightBackdrop
             ? Color(red: 0.26, green: 0.26, blue: 0.29).opacity(0.82)
             : (onDark ? .white : .black)
+        let useRoundHighlights = droplet.useRoundHighlights
+        let isKaset = song.sourceApp == .kaset || song.sourceApp == .kasetPlus
+        let useSkipTenSeconds = droplet.skipTenSeconds && !isKaset
 
         HStack(spacing: 0) {
             MiniPlayerSideSlotButton(
@@ -2877,6 +2861,7 @@ private extension MiniPlayerMorphStage {
                 usePlusLighter: effectivePlusLighter,
                 usesDarkSurface: usesDarkSurface,
                 useGreyOnLightBackdrop: useGreyOnLightBackdrop,
+                useRoundHighlights: useRoundHighlights,
                 horizontalAlignment: .leading,
                 scale: sc
             ) { action in
@@ -2886,8 +2871,8 @@ private extension MiniPlayerMorphStage {
             Spacer(minLength: 0)
 
             MiniPlayerGlyphButton(
-                systemImage: "backward.fill",
-                fontSize: 21 * sc,
+                systemImage: useSkipTenSeconds ? "gobackward.10" : "backward.fill",
+                fontSize: (useSkipTenSeconds ? 20 : 21) * sc,
                 weight: .semibold,
                 hitSize: 36 * sc,
                 foreground: primaryInk,
@@ -2895,10 +2880,16 @@ private extension MiniPlayerMorphStage {
                 highlightUsesPlusLighter: effectivePlusLighter,
                 usesDarkSurface: usesDarkSurface,
                 useGreyOnLightBackdrop: useGreyOnLightBackdrop,
-                isDisabled: !song.hasTrack,
-                helpText: "Previous"
+                useRoundHighlights: useRoundHighlights,
+                symbolAnimation: useSkipTenSeconds ? .rotateCounterClockwise : .skipBackward,
+                isDisabled: !song.hasTrack || (useSkipTenSeconds && !song.canSeek),
+                helpText: useSkipTenSeconds ? "Back 10 seconds" : "Previous"
             ) {
-                droplet.controller.previousTrack()
+                if useSkipTenSeconds {
+                    droplet.controller.seekRelative(by: -10)
+                } else {
+                    droplet.controller.previousTrack()
+                }
             }
 
             Spacer(minLength: 0)
@@ -2913,6 +2904,7 @@ private extension MiniPlayerMorphStage {
                 highlightUsesPlusLighter: effectivePlusLighter,
                 usesDarkSurface: usesDarkSurface,
                 useGreyOnLightBackdrop: useGreyOnLightBackdrop,
+                useRoundHighlights: useRoundHighlights,
                 isDisabled: !song.hasTrack,
                 helpText: song.isPlaying ? "Pause" : "Play"
             ) {
@@ -2922,8 +2914,8 @@ private extension MiniPlayerMorphStage {
             Spacer(minLength: 0)
 
             MiniPlayerGlyphButton(
-                systemImage: "forward.fill",
-                fontSize: 21 * sc,
+                systemImage: useSkipTenSeconds ? "goforward.10" : "forward.fill",
+                fontSize: (useSkipTenSeconds ? 20 : 21) * sc,
                 weight: .semibold,
                 hitSize: 36 * sc,
                 foreground: primaryInk,
@@ -2931,10 +2923,16 @@ private extension MiniPlayerMorphStage {
                 highlightUsesPlusLighter: effectivePlusLighter,
                 usesDarkSurface: usesDarkSurface,
                 useGreyOnLightBackdrop: useGreyOnLightBackdrop,
-                isDisabled: !song.hasTrack,
-                helpText: "Next"
+                useRoundHighlights: useRoundHighlights,
+                symbolAnimation: useSkipTenSeconds ? .rotateClockwise : .skipForward,
+                isDisabled: !song.hasTrack || (useSkipTenSeconds && !song.canSeek),
+                helpText: useSkipTenSeconds ? "Forward 10 seconds" : "Next"
             ) {
-                droplet.controller.nextTrack()
+                if useSkipTenSeconds {
+                    droplet.controller.seekRelative(by: 10)
+                } else {
+                    droplet.controller.nextTrack()
+                }
             }
 
             Spacer(minLength: 0)
@@ -2951,6 +2949,7 @@ private extension MiniPlayerMorphStage {
                 usePlusLighter: effectivePlusLighter,
                 usesDarkSurface: usesDarkSurface,
                 useGreyOnLightBackdrop: useGreyOnLightBackdrop,
+                useRoundHighlights: useRoundHighlights,
                 horizontalAlignment: .trailing,
                 scale: sc
             ) { action in
@@ -3179,6 +3178,157 @@ private final class MiniPlayerDragNSView: NSView {
 
     override func mouseUp(with event: NSEvent) {
         controller?.endDrag(with: event)
+    }
+}
+
+/// First-click interactive target for thumbnail album art: opens the active music app on click
+/// while handing off smoothly to `MiniPlayerWindowController` if the user starts dragging.
+private struct MiniPlayerArtworkActionCatcher: NSViewRepresentable {
+    let controller: MiniPlayerWindowController?
+    let helpText: String
+    let onPressChanged: (Bool) -> Void
+    let onClick: () -> Void
+
+    func makeNSView(context: Context) -> MiniPlayerArtworkActionNSView {
+        let view = MiniPlayerArtworkActionNSView(frame: .zero)
+        view.configure(controller: controller, helpText: helpText, onPressChanged: onPressChanged, onClick: onClick)
+        return view
+    }
+
+    func updateNSView(_ nsView: MiniPlayerArtworkActionNSView, context: Context) {
+        nsView.configure(controller: controller, helpText: helpText, onPressChanged: onPressChanged, onClick: onClick)
+    }
+}
+
+private final class MiniPlayerArtworkActionNSView: NSView {
+    private weak var controller: MiniPlayerWindowController?
+    private var onPressChanged: ((Bool) -> Void)?
+    private var onClick: (() -> Void)?
+    private var tracking: NSTrackingArea?
+    private var isShowingPointingCursor = false
+    private var isPressed = false
+    private var didStartDrag = false
+    private var mouseDownEvent: NSEvent?
+    private var mouseDownScreenPoint: NSPoint = .zero
+
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    func configure(
+        controller: MiniPlayerWindowController?,
+        helpText: String,
+        onPressChanged: @escaping (Bool) -> Void,
+        onClick: @escaping () -> Void
+    ) {
+        self.controller = controller
+        self.toolTip = helpText
+        self.onPressChanged = onPressChanged
+        self.onClick = onClick
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            resetCursorAndPress()
+        }
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        if !isShowingPointingCursor {
+            NSCursor.pointingHand.set()
+            isShowingPointingCursor = true
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if isShowingPointingCursor {
+            NSCursor.arrow.set()
+            isShowingPointingCursor = false
+        }
+        if isPressed && !didStartDrag {
+            isPressed = false
+            onPressChanged?(false)
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.control) {
+            super.mouseDown(with: event)
+            return
+        }
+        mouseDownEvent = event
+        mouseDownScreenPoint = NSEvent.mouseLocation
+        didStartDrag = false
+        isPressed = true
+        onPressChanged?(true)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        if didStartDrag {
+            controller?.updateDrag(with: event)
+            return
+        }
+        let current = NSEvent.mouseLocation
+        if hypot(current.x - mouseDownScreenPoint.x, current.y - mouseDownScreenPoint.y) >= 4 {
+            didStartDrag = true
+            if isPressed {
+                isPressed = false
+                onPressChanged?(false)
+            }
+            if isShowingPointingCursor {
+                NSCursor.arrow.set()
+                isShowingPointingCursor = false
+            }
+            if let down = mouseDownEvent {
+                controller?.beginDrag(with: down)
+            }
+            controller?.updateDrag(with: event)
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let wasDragging = didStartDrag
+        let wasPressed = isPressed
+        mouseDownEvent = nil
+        didStartDrag = false
+        isPressed = false
+        if wasPressed {
+            onPressChanged?(false)
+        }
+        if wasDragging {
+            controller?.endDrag(with: event)
+            return
+        }
+        let local = convert(event.locationInWindow, from: nil)
+        if wasPressed && bounds.contains(local) {
+            onClick?()
+        }
+    }
+
+    private func resetCursorAndPress() {
+        if isShowingPointingCursor {
+            NSCursor.arrow.set()
+            isShowingPointingCursor = false
+        }
+        if isPressed {
+            isPressed = false
+            onPressChanged?(false)
+        }
+        didStartDrag = false
+        mouseDownEvent = nil
     }
 }
 

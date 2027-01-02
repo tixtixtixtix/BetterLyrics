@@ -1,7 +1,7 @@
 {
   "id": "better-lyrics",
   "name": "Better Lyrics",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "summary": "Word-synced lyrics, translations, and a floating mini player",
   "description": "Better Lyrics brings an expanded multi-line word-synced lyrics stage to Droppy's shelf, a resizable pop-out lyrics window, and a floating Mini Player.\n\nPowered by Unison, Better Lyrics, LyricsPlus, and LRCLIB, it renders smooth GPU-accelerated word-by-word phrase sweeps, automatic whole-line lyric translations (with bracketed backing vocal translations and independent size & weight controls), editable belted-word wave & progressive glow, animated 3-dot instrumental breaks, adjustable background vocal scale with optional reveal animation, left-and-right multi-singer duet alignment, true overlapping-line unblur, manual trackpad browsing with automatic return, and tap-to-seek for Apple Music, Spotify, Kaset, and KasetPlus. The Mini Player adds Mini, Compact, Expanded Artwork, Lyric, and Up Next views with 1:1 continuous scroll/pinch morphing, customizable side controls (including Shuffle and Repeat), animated AutoMix and live CoreAudio waveform indicators, mirrored blurred & waveform-color backdrops, platform-native favorite icons, adjustable scale, 9-point PiP snapping, and edge stashing.",
   "category": "Media",

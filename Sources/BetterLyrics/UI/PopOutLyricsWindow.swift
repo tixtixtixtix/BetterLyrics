@@ -1314,18 +1314,11 @@ private struct PopOutLyricsContentView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background {
-                let smallFrost = (stashedEdge != nil || height < 110) ? droplet.droppySmallSurfaceFrostAmount : 0.0
                 ZStack {
                     DroppyPanelSurface(cornerRadius: resolvedRadius)
-                    if smallFrost > 0.01 {
-                        PopOutFrostMaterialView()
-                            .clipShape(shape)
-                            .opacity(smallFrost)
-                            .allowsHitTesting(false)
-                    }
                     // Keep a subtle >= 0.05 alpha floor inside the rounded shape so macOS WindowServer
                     // never treats transparent Liquid Glass pixels as click-through.
-                    shape.fill((colorScheme == .dark ? Color.black : Color.white).opacity(stashedEdge != nil ? 0.14 : 0.06))
+                    shape.fill((colorScheme == .dark ? Color.black : Color.white).opacity(stashedEdge != nil ? 0.22 : 0.06))
                 }
             }
             .overlay {
@@ -1430,34 +1423,6 @@ private struct PopOutLyricsContentView: View {
         }
         .frame(maxWidth: .infinity)
         .frame(height: barHeight)
-    }
-}
-
-private final class PopOutFrostMaterialNSView: NSVisualEffectView {
-    override var mouseDownCanMoveWindow: Bool { false }
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-}
-
-private struct PopOutFrostMaterialView: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = PopOutFrostMaterialNSView(frame: .zero)
-        view.material = .popover
-        view.blendingMode = .behindWindow
-        view.state = .active
-        return view
-    }
-
-    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSVisualEffectView, context: Context) -> CGSize? {
-        CGSize(
-            width: proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? 0,
-            height: proposal.height.flatMap { $0.isFinite ? $0 : nil } ?? 0
-        )
-    }
-
-    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
-        if nsView.material != .popover { nsView.material = .popover }
-        if nsView.blendingMode != .behindWindow { nsView.blendingMode = .behindWindow }
-        if nsView.state != .active { nsView.state = .active }
     }
 }
 

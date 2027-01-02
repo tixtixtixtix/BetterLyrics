@@ -112,7 +112,6 @@ final class LiveWaveformNSView: NSView {
     private var isRetainingTap = false
     private var shouldAnimate = false
     private var displayLink: CADisplayLink?
-    private var isWaitingForAudio = false
     private var lastFrameTime: CFTimeInterval = 0
     private var smoothedLevels: [CGFloat]
     private var currentInk: CGColor?
@@ -218,7 +217,6 @@ final class LiveWaveformNSView: NSView {
     private func startFrameLoop() {
         guard displayLink == nil, let window else { return }
         lastFrameTime = CACurrentMediaTime()
-        isWaitingForAudio = false
         let link = window.displayLink(target: self, selector: #selector(handleTick))
         link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
         link.add(to: .main, forMode: .common)
@@ -226,6 +224,9 @@ final class LiveWaveformNSView: NSView {
     }
 
     private func stopFrameLoop() {
+        if displayLink?.isPaused == true {
+            LiveAudioSpectrumTap.shared.cancelWait(token: tapToken)
+        }
         displayLink?.invalidate()
         displayLink = nil
     }
@@ -240,19 +241,17 @@ final class LiveWaveformNSView: NSView {
         lastFrameTime = now
 
         let measured = shouldAnimate ? LiveAudioSpectrumTap.shared.snapshot() : .zero
-        let isResting = measured == .zero && !hasNonZeroBar()
-        if isResting && !shouldAnimate {
-            stopFrameLoop()
+        if measured == .zero && !hasNonZeroBar() {
+            guard shouldAnimate else { stopFrameLoop(); return }
+            // No display callbacks for stationary dots, even with a denied or
+            // stale tap. The first nonzero spectrum resumes the same 60 Hz link.
+            if LiveAudioSpectrumTap.shared.waitIfSilent(token: tapToken, resume: { [weak self] in
+                self?.displayLink?.isPaused = false
+            }) {
+                displayLink?.isPaused = true
+            }
             return
         }
-        if isWaitingForAudio != isResting {
-            isWaitingForAudio = isResting
-            // Stationary dots don't need a full-rate display link. Resume 60 Hz on the
-            // first measured band without changing the attack or peak heights.
-            let rate: Float = isResting ? 30 : 60
-            displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: rate, preferred: rate)
-        }
-        if isResting { return }
         let attack = CGFloat(1 - exp(-dt / 0.018))
         let release = CGFloat(1 - exp(-dt / 0.085))
         var changed = false
@@ -637,18 +636,7 @@ struct ExplicitBadgeView: View {
 
 // MARK: - Isolated Low-CPU Solid-Color Progress Bar & Timestamps
 
-private struct MiniPlayerProgressSchedule: TimelineSchedule {
-    let isRunning: Bool
-    let interval: TimeInterval
-
-    func entries(from startDate: Date, mode: TimelineScheduleMode) -> some Sequence<Date> {
-        PeriodicTimelineSchedule(from: startDate, by: interval)
-            .entries(from: startDate, mode: mode)
-            .prefix(isRunning ? Int.max : 0)
-    }
-}
-
-/// Isolated leaf progress bar & tabular timestamps (`1:00` / `-2:00`) using a calm 4 Hz timeline
+/// Isolated leaf progress bar & tabular timestamps (`1:00` / `-2:00`) using a 4 Hz clock
 /// ONLY while playing and visible. Renders a clean SOLID single color (never a gradient), and
 /// switches to dark ink where bright artwork would wash out light controls.
 struct MiniPlayerProgressBar: View {
@@ -666,6 +654,7 @@ struct MiniPlayerProgressBar: View {
     @State private var isScrubbing = false
     @State private var scrubFraction: Double = 0
     @State private var isHovered = false
+    @State private var progressTick = 0
 
     private var effectivePlusLighter: Bool {
         usePlusLighter && !useGreyOnLightBackdrop
@@ -673,20 +662,18 @@ struct MiniPlayerProgressBar: View {
 
     var body: some View {
         let _ = song.seekRevision
-        let _ = song.isPlaying
-        let _ = song.length
-
+        let _ = progressTick
         let isTicking = song.isPlaying && isActive && !isScrubbing
-        let interval = song.lowPowerOptions.contains(.slowerTimeline) ? 1.0 : 0.25
-        TimelineView(MiniPlayerProgressSchedule(isRunning: isTicking, interval: interval)) { timeline in
-            let duration = max(0, song.length)
-            let livePos = song.position(at: isTicking ? timeline.date : .now)
-            let displayPos = isScrubbing ? (scrubFraction * duration) : livePos
-            let fraction: Double = duration > 0.1
-                ? min(1.0, max(0.0, displayPos / duration))
-                : 0.0
-            let remaining = max(0, duration - displayPos)
+        let interval: Duration? = isTicking
+            ? (song.lowPowerOptions.contains(.slowerTimeline) ? .seconds(1) : .milliseconds(250)) : nil
+        let duration = max(0, song.length)
+        let displayPos = isScrubbing ? scrubFraction * duration : song.position(at: .now)
+        let fraction = duration > 0.1 ? min(1.0, max(0.0, displayPos / duration)) : 0
+        let remaining = max(0, duration - displayPos)
 
+        // A custom TimelineSchedule can keep NSHostingView laying out between
+        // ticks. Sleep between samples and read the real clock after each wake.
+        Group {
             HStack(spacing: 8 * scale) {
                 Text(Self.formatTime(displayPos))
                     .font(.system(size: 10.5 * scale, weight: .medium).monospacedDigit())
@@ -743,6 +730,14 @@ struct MiniPlayerProgressBar: View {
             }
             .frame(height: 18 * scale)
         }
+        .task(id: interval) {
+            guard let interval else { return }
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: interval, tolerance: .milliseconds(12)) }
+                catch { return }
+                progressTick &+= 1
+            }
+        }
     }
 
     private var onDarkSurface: Bool {
@@ -780,6 +775,121 @@ struct MiniPlayerProgressBar: View {
 
 // MARK: - Bold Frameless Transport Buttons + Platform-Native Like / Up Next Switcher
 
+struct MediaControlHighlightBackground: View {
+    let isCircular: Bool
+    let size: CGFloat
+    let fill: Color
+    let usePlusLighter: Bool
+    let isPressed: Bool
+
+    var body: some View {
+        Group {
+            if isCircular {
+                Circle().fill(fill)
+            } else {
+                RoundedRectangle(cornerRadius: size * 0.28, style: .continuous).fill(fill)
+            }
+        }
+        .blendMode(usePlusLighter ? .plusLighter : .normal)
+        .frame(width: size, height: size)
+        .scaleEffect(isPressed ? 1.0 : 0.78)
+    }
+}
+
+enum TransportSymbolAnimation {
+    case none
+    case rotateClockwise
+    case rotateCounterClockwise
+    case skipForward
+    case skipBackward
+}
+
+private struct TrackSkipTriangleTransition: ViewModifier {
+    let scale: CGFloat
+    let opacity: Double
+    let offsetX: CGFloat
+
+    func body(content: Content) -> some View {
+        content
+            .scaleEffect(scale)
+            .opacity(opacity)
+            .offset(x: offsetX)
+    }
+}
+
+/// Apple Music-style two-triangle track skip glyph (`forward.fill` / `backward.fill`):
+/// on each tap, the trailing triangle shifts over into the leading slot, the old leading
+/// triangle scales/fades out forward, and a fresh triangle blooms into the vacated slot.
+private struct TrackSkipSymbolView: View {
+    let isForward: Bool
+    let trigger: Int
+    let fontSize: CGFloat
+    let weight: Font.Weight
+    let foreground: Color
+    let isDisabled: Bool
+    let usePlusLighter: Bool
+
+    var body: some View {
+        let dir: CGFloat = isForward ? 1.0 : -1.0
+        let triangleFontSize = fontSize * 0.88
+        let step = fontSize * 0.71
+        let halfStep = step * 0.5
+        let travel = step * 0.58
+        let minScale: CGFloat = 0.08
+        // Compensate for `scaleEffect` scaling the inner resting offset so each entering/exiting
+        // triangle scales around its own center along a pure horizontal line.
+        let edgeCompensatedDX = (1.0 - minScale) * halfStep + travel
+        let anim: Animation? = LyricsMotion.isReduced
+            ? nil
+            : .spring(response: 0.32, dampingFraction: 0.76)
+
+        ZStack {
+            ForEach([trigger, trigger + 1], id: \.self) { id in
+                let isFrontSlot = (id == trigger)
+                let restingX: CGFloat = isFrontSlot ? (dir * halfStep) : (-dir * halfStep)
+
+                Image(systemName: "play.fill")
+                    .font(.system(size: triangleFontSize, weight: weight))
+                    .foregroundStyle(foreground)
+                    .scaleEffect(x: isForward ? 1.0 : -1.0, y: 1.0)
+                    .offset(x: restingX)
+                    .transition(
+                        .asymmetric(
+                            insertion: .modifier(
+                                active: TrackSkipTriangleTransition(
+                                    scale: minScale,
+                                    opacity: 0.0,
+                                    offsetX: -dir * edgeCompensatedDX
+                                ),
+                                identity: TrackSkipTriangleTransition(
+                                    scale: 1.0,
+                                    opacity: 1.0,
+                                    offsetX: 0
+                                )
+                            ),
+                            removal: .modifier(
+                                active: TrackSkipTriangleTransition(
+                                    scale: minScale,
+                                    opacity: 0.0,
+                                    offsetX: dir * edgeCompensatedDX
+                                ),
+                                identity: TrackSkipTriangleTransition(
+                                    scale: 1.0,
+                                    opacity: 1.0,
+                                    offsetX: 0
+                                )
+                            )
+                        )
+                    )
+            }
+        }
+        .compositingGroup()
+        .opacity(isDisabled ? 0.32 : 1.0)
+        .blendMode(usePlusLighter ? .plusLighter : .normal)
+        .animation(anim, value: trigger)
+    }
+}
+
 struct MiniPlayerGlyphButton: View {
     let systemImage: String
     let fontSize: CGFloat
@@ -790,12 +900,15 @@ struct MiniPlayerGlyphButton: View {
     var highlightUsesPlusLighter: Bool = false
     var usesDarkSurface: Bool = false
     var useGreyOnLightBackdrop: Bool = false
+    var useRoundHighlights: Bool = false
+    var symbolAnimation: TransportSymbolAnimation = .none
     let isDisabled: Bool
     let helpText: String
     let action: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var isPressed = false
+    @State private var animationTrigger = 0
 
     private var effectivePlusLighter: Bool {
         usePlusLighter && !useGreyOnLightBackdrop
@@ -818,17 +931,15 @@ struct MiniPlayerGlyphButton: View {
             ? 0.18
             : (effectiveHighlightPlusLighter ? 0.24 : 0.16)
         ZStack {
-            Circle()
-                .fill(highlightBase.opacity(activePress ? pressOpacity : 0.0))
-                .blendMode(effectiveHighlightPlusLighter ? .plusLighter : .normal)
-                .frame(width: hitSize, height: hitSize)
-                .scaleEffect(activePress ? 1.0 : 0.78)
+            MediaControlHighlightBackground(
+                isCircular: useRoundHighlights,
+                size: hitSize,
+                fill: highlightBase.opacity(activePress ? pressOpacity : 0.0),
+                usePlusLighter: effectiveHighlightPlusLighter,
+                isPressed: activePress
+            )
 
-            Image(systemName: systemImage)
-                .font(.system(size: fontSize, weight: weight))
-                .foregroundStyle(isDisabled ? foreground.opacity(0.32) : foreground)
-                .blendMode(effectivePlusLighter ? .plusLighter : .normal)
-                .contentTransition(.symbolEffect(.replace, options: .speed(2.0)))
+            glyphContent
         }
         .frame(width: hitSize, height: hitSize)
         .scaleEffect(activePress ? 0.86 : 1.0)
@@ -839,12 +950,71 @@ struct MiniPlayerGlyphButton: View {
                 isEnabled: !isDisabled,
                 onHoverChanged: { _ in },
                 onPressChanged: { isPressed = $0 },
-                onClick: action
+                onClick: {
+                    if !LyricsMotion.isReduced {
+                        animationTrigger &+= 1
+                    }
+                    action()
+                }
             )
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(helpText)
         .accessibilityAddTraits(.isButton)
+    }
+
+    @ViewBuilder
+    private var glyphContent: some View {
+        switch symbolAnimation {
+        case .skipForward:
+            TrackSkipSymbolView(
+                isForward: true,
+                trigger: animationTrigger,
+                fontSize: fontSize,
+                weight: weight,
+                foreground: foreground,
+                isDisabled: isDisabled,
+                usePlusLighter: effectivePlusLighter
+            )
+        case .skipBackward:
+            TrackSkipSymbolView(
+                isForward: false,
+                trigger: animationTrigger,
+                fontSize: fontSize,
+                weight: weight,
+                foreground: foreground,
+                isDisabled: isDisabled,
+                usePlusLighter: effectivePlusLighter
+            )
+        case .rotateClockwise:
+            rotatingGlyph(clockwise: true)
+        case .rotateCounterClockwise:
+            rotatingGlyph(clockwise: false)
+        case .none:
+            Image(systemName: systemImage)
+                .font(.system(size: fontSize, weight: weight))
+                .foregroundStyle(isDisabled ? foreground.opacity(0.32) : foreground)
+                .blendMode(effectivePlusLighter ? .plusLighter : .normal)
+                .contentTransition(.symbolEffect(.replace, options: .speed(2.0)))
+        }
+    }
+
+    @ViewBuilder
+    private func rotatingGlyph(clockwise: Bool) -> some View {
+        let base = Image(systemName: systemImage)
+            .font(.system(size: fontSize, weight: weight))
+            .foregroundStyle(isDisabled ? foreground.opacity(0.32) : foreground)
+            .blendMode(effectivePlusLighter ? .plusLighter : .normal)
+
+        if #available(macOS 15.0, *) {
+            if clockwise {
+                base.symbolEffect(.rotate.clockwise.byLayer, options: .speed(1.35), value: animationTrigger)
+            } else {
+                base.symbolEffect(.rotate.counterClockwise.byLayer, options: .speed(1.35), value: animationTrigger)
+            }
+        } else {
+            base.symbolEffect(.bounce, value: animationTrigger)
+        }
     }
 }
 
@@ -863,6 +1033,7 @@ struct MiniPlayerSideSlotButton: View {
     let usePlusLighter: Bool
     var usesDarkSurface: Bool = false
     var useGreyOnLightBackdrop: Bool = false
+    var useRoundHighlights: Bool = false
     var horizontalAlignment: HorizontalAlignment = .center
     let scale: CGFloat
     let onTrigger: (MiniPlayerSideAction) -> Void
@@ -893,10 +1064,11 @@ struct MiniPlayerSideSlotButton: View {
         case .favorite: return song.isLiked
         case .upNext: return isUpNextActive
         case .lyrics: return isLyricsActive
+        case .translate: return song.translationConfig.enabled
         case .shuffle: return song.isShuffling
         case .repeatMode: return song.repeatMode != .off
         case .popOutLyrics: return isPopOutOpen
-        case .seekBackward, .seekForward, .openPlayer, .none: return false
+        case .none: return false
         }
     }
 
@@ -906,10 +1078,9 @@ struct MiniPlayerSideSlotButton: View {
         case .favorite: return !song.hasTrack || !song.canLike
         case .upNext: return !song.hasTrack
         case .lyrics: return !isLyricsActive && !hasAvailableLyrics
+        case .translate: return false
         case .shuffle, .repeatMode: return !song.hasTrack || song.sourceApp == nil
         case .popOutLyrics: return false
-        case .seekBackward, .seekForward: return !song.hasTrack || !song.canSeek
-        case .openPlayer: return song.sourceApp == nil
         }
     }
 
@@ -923,6 +1094,12 @@ struct MiniPlayerSideSlotButton: View {
             }
         case .upNext: return "list.bullet"
         case .lyrics: return isLyricsActive ? "quote.bubble.fill" : "quote.bubble"
+        case .translate:
+            if song.translationConfig.enabled,
+               NSImage(systemSymbolName: "translate.fill", accessibilityDescription: nil) != nil {
+                return "translate.fill"
+            }
+            return "translate"
         case .shuffle: return song.isShuffling ? "shuffle.circle.fill" : "shuffle"
         case .repeatMode:
             switch song.repeatMode {
@@ -931,9 +1108,6 @@ struct MiniPlayerSideSlotButton: View {
             case .one: return "repeat.1.circle.fill"
             }
         case .popOutLyrics: return isPopOutOpen ? "macwindow" : "arrow.up.right.square"
-        case .seekBackward: return "gobackward.15"
-        case .seekForward: return "goforward.15"
-        case .openPlayer: return "arrow.up.forward.app"
         case .none: return ""
         }
     }
@@ -947,6 +1121,8 @@ struct MiniPlayerSideSlotButton: View {
             base = isUpNextActive ? "Back to artwork" : "Up Next"
         case .lyrics:
             base = isDisabled ? "No lyrics available" : (isLyricsActive ? "Hide lyrics" : "Show lyrics")
+        case .translate:
+            base = song.translationConfig.enabled ? "Hide translations" : "Translate lyrics"
         case .shuffle:
             base = song.isShuffling ? "Turn off shuffle" : "Shuffle"
         case .repeatMode:
@@ -957,12 +1133,6 @@ struct MiniPlayerSideSlotButton: View {
             }
         case .popOutLyrics:
             base = isPopOutOpen ? "Close pop-out lyrics" : "Open pop-out lyrics"
-        case .seekBackward:
-            base = "Back 15 seconds"
-        case .seekForward:
-            base = "Forward 15 seconds"
-        case .openPlayer:
-            base = "Open \(song.sourceApp?.displayName ?? "music app")"
         case .none:
             base = ""
         }
@@ -1011,16 +1181,19 @@ struct MiniPlayerSideSlotButton: View {
                 : (effectivePlusLighter ? 0.24 : 0.16)
             let activeDotAlpha: Double = useGreyOnLightBackdrop ? 0.70 : 0.62
             let inactiveDotAlpha: Double = useGreyOnLightBackdrop ? 0.28 : 0.26
+            let iconFontSize: CGFloat = (activeAction == .translate ? 16.5 : 19.5) * scale
             ZStack {
-                Circle()
-                    .fill(baseInk.opacity(activePress ? pressOpacity : 0.0))
-                    .blendMode(effectivePlusLighter ? .plusLighter : .normal)
-                    .frame(width: 36 * scale, height: 36 * scale)
-                    .scaleEffect(activePress ? 1.0 : 0.78)
+                MediaControlHighlightBackground(
+                    isCircular: useRoundHighlights,
+                    size: 36 * scale,
+                    fill: baseInk.opacity(activePress ? pressOpacity : 0.0),
+                    usePlusLighter: effectivePlusLighter,
+                    isPressed: activePress
+                )
 
                 VStack(spacing: hasAlternate ? 3.0 * scale : 0) {
                     Image(systemName: symbolName)
-                        .font(.system(size: 19.5 * scale, weight: .semibold))
+                        .font(.system(size: iconFontSize, weight: .semibold))
                         .foregroundStyle(iconColor)
                         .blendMode(effectivePlusLighter ? .plusLighter : .normal)
                         .contentTransition(.symbolEffect(.replace, options: .speed(2.0)))
@@ -1235,6 +1408,7 @@ final class AutoMixIconNSView: NSView {
 struct MiniPlayerActivityIndicatorView: View {
     let isAutoMixing: Bool
     let usesPresetWaveform: Bool
+    var reducesAutoMixMotion: Bool = false
     let isPlaying: Bool
     let isActive: Bool
     let ink: Color
@@ -1244,7 +1418,7 @@ struct MiniPlayerActivityIndicatorView: View {
     var alignment: Alignment = .trailing
 
     var body: some View {
-        let reduced = LyricsMotion.isReduced || usesPresetWaveform
+        let reduced = LyricsMotion.isReduced || reducesAutoMixMotion
         let morphAnim: Animation = reduced
             ? .easeOut(duration: 0.18)
             : .spring(response: 0.44, dampingFraction: 0.86)
@@ -1272,7 +1446,7 @@ struct MiniPlayerActivityIndicatorView: View {
 
             AutoMixIconView(
                 isPlaying: isPlaying,
-                isActive: isActive && isAutoMixing && !usesPresetWaveform,
+                isActive: isActive && isAutoMixing && !reducesAutoMixMotion,
                 ink: ink,
                 scale: scale
             )

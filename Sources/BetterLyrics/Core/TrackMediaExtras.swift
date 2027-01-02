@@ -12,6 +12,7 @@ enum TrackMediaExtras {
         let isExplicit: Bool
         let fallbackArtworkURL: URL?
         let animatedArtworkURL: URL?
+        let didCheckMotionArtwork: Bool
     }
 
     struct ResolvedArtwork: @unchecked Sendable {
@@ -148,16 +149,21 @@ enum TrackMediaExtras {
     // MARK: - iTunes Metadata + Apple Music Animated Album Cover Fetching
 
     /// Fetches explicitness, high-res 1000×1000 fallback artwork, and Apple Music's official square
-    /// animated album cover video (when the album has motion artwork on `music.apple.com`).
-    static func fetchEnrichment(title: String, artist: String, album: String = "") async -> TrackEnrichment {
+    /// animated album cover video (when enabled and the album has motion artwork on `music.apple.com`).
+    static func fetchEnrichment(
+        title: String,
+        artist: String,
+        album: String = "",
+        includeMotionArtwork: Bool = true
+    ) async -> TrackEnrichment {
         let cleanTitle = cleanMediaText(title)
         let cleanArtist = cleanMediaText(artist)
         let cleanAlbum = cleanMediaText(album)
         guard !cleanTitle.isEmpty else {
-            return TrackEnrichment(isExplicit: false, fallbackArtworkURL: nil, animatedArtworkURL: nil)
+            return TrackEnrichment(isExplicit: false, fallbackArtworkURL: nil, animatedArtworkURL: nil, didCheckMotionArtwork: includeMotionArtwork)
         }
         let key = "\(cleanTitle.lowercased())|\(cleanArtist.lowercased())|\(cleanAlbum.lowercased())"
-        if let hit = cachedEnrichment(for: key) {
+        if let hit = cachedEnrichment(for: key), (!includeMotionArtwork || hit.didCheckMotionArtwork) {
             return hit
         }
 
@@ -170,13 +176,13 @@ enum TrackMediaExtras {
             URLQueryItem(name: "limit", value: "10"),
         ]
         guard let url = components?.url else {
-            return TrackEnrichment(isExplicit: false, fallbackArtworkURL: nil, animatedArtworkURL: nil)
+            return TrackEnrichment(isExplicit: false, fallbackArtworkURL: nil, animatedArtworkURL: nil, didCheckMotionArtwork: includeMotionArtwork)
         }
 
         do {
             let (data, response) = try await session.data(from: url)
             guard (response as? HTTPURLResponse)?.statusCode == 200 else {
-                return TrackEnrichment(isExplicit: false, fallbackArtworkURL: nil, animatedArtworkURL: nil)
+                return TrackEnrichment(isExplicit: false, fallbackArtworkURL: nil, animatedArtworkURL: nil, didCheckMotionArtwork: includeMotionArtwork)
             }
             let decoded = try JSONDecoder().decode(ITunesSearchResponse.self, from: data)
             let normTitle = normalizeMatch(cleanTitle)
@@ -229,29 +235,32 @@ enum TrackMediaExtras {
 
             // Try up to 2 top distinct matching album pages for Apple Music square motion artwork.
             var animatedURL: URL?
-            var seenCollectionIDs: Set<Int> = []
-            for entry in scored where entry.score >= 30 {
-                guard let cid = entry.item.collectionId,
-                      let viewURL = entry.item.collectionViewUrl,
-                      seenCollectionIDs.insert(cid).inserted else {
-                    continue
+            if includeMotionArtwork {
+                var seenCollectionIDs: Set<Int> = []
+                for entry in scored where entry.score >= 30 {
+                    guard let cid = entry.item.collectionId,
+                          let viewURL = entry.item.collectionViewUrl,
+                          seenCollectionIDs.insert(cid).inserted else {
+                        continue
+                    }
+                    if let resolvedMotion = await fetchAnimatedArtworkURL(collectionID: cid, collectionViewURL: viewURL) {
+                        animatedURL = resolvedMotion
+                        break
+                    }
+                    if seenCollectionIDs.count >= 2 { break }
                 }
-                if let resolvedMotion = await fetchAnimatedArtworkURL(collectionID: cid, collectionViewURL: viewURL) {
-                    animatedURL = resolvedMotion
-                    break
-                }
-                if seenCollectionIDs.count >= 2 { break }
             }
 
             let result = TrackEnrichment(
                 isExplicit: explicit,
                 fallbackArtworkURL: artURL,
-                animatedArtworkURL: animatedURL
+                animatedArtworkURL: animatedURL,
+                didCheckMotionArtwork: includeMotionArtwork
             )
             storeEnrichment(result, for: key)
             return result
         } catch {
-            return TrackEnrichment(isExplicit: false, fallbackArtworkURL: nil, animatedArtworkURL: nil)
+            return TrackEnrichment(isExplicit: false, fallbackArtworkURL: nil, animatedArtworkURL: nil, didCheckMotionArtwork: false)
         }
     }
 
