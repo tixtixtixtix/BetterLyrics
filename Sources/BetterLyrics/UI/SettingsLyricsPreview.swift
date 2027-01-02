@@ -48,7 +48,7 @@ struct SettingsLyricsPreview: View {
                 if let liveTr = droplet.controller.song.translations[chosen.id], !liveTr.isEmpty {
                     nextTr = String(liveTr.prefix(48))
                 } else {
-                    nextTr = Self.fallbackTranslation
+                    nextTr = nil
                 }
             }
         }
@@ -158,7 +158,7 @@ struct SettingsLyricsPreview: View {
     private func sampleLine(width: CGFloat) -> some View {
         let weight = droplet.lyricFontWeight
         let trConfig = droplet.translationConfig
-        let previewTrText = trConfig.enabled ? (excerptTranslation ?? Self.fallbackTranslation) : nil
+        let previewTrText = trConfig.enabled ? excerptTranslation : nil
         let previewTranslations: [Int: String] = previewTrText.map { [excerpt.id: $0] } ?? [:]
         let longest = [
             (excerpt.text, fontSize, weight.nsFontWeight),

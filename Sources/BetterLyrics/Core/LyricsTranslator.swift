@@ -180,8 +180,17 @@ public enum LyricsTranslator {
         store.removePrefix("\(trackKey)|")
     }
 
-    public static func cached(trackKey: String, language: LyricsTranslationLanguage) -> [Int: String]? {
-        store.get("\(trackKey)|\(language.resolvedCode.lowercased())")
+    private static func key(_ track: String, _ language: LyricsTranslationLanguage, _ lines: [LyricLine]) -> String {
+        var hash = Hasher()
+        for line in lines {
+            hash.combine(line.id); hash.combine(line.text); hash.combine(line.background?.text)
+            hash.combine(line.isBackgroundOnly); hash.combine(line.embeddedTranslations)
+        }
+        return "\(track)|\(language.resolvedCode.lowercased())|\(hash.finalize())"
+    }
+
+    public static func cached(trackKey: String, language: LyricsTranslationLanguage, lines: [LyricLine]) -> [Int: String]? {
+        store.get(key(trackKey, language, lines))
     }
 
     /// Translates all eligible lines (lead + backing vocals combined in brackets) for the given track.
@@ -194,7 +203,7 @@ public enum LyricsTranslator {
         guard !lines.isEmpty else { return LyricsTranslationResult(translations: [:], succeeded: true) }
         let targetCode = language.resolvedCode
         let targetBase = language.resolvedBaseCode
-        let cacheKey = "\(trackKey)|\(targetCode.lowercased())"
+        let cacheKey = key(trackKey, language, lines)
 
         if !bypassCache, let hit = store.get(cacheKey) {
             return LyricsTranslationResult(translations: hit, succeeded: true)
@@ -203,16 +212,16 @@ public enum LyricsTranslator {
         // Tier 0: Native embedded TTML translations matching the user's target language (0 ms).
         let embedded = resolveEmbeddedTranslations(lines: lines, targetCode: targetCode, targetBase: targetBase)
         let nonEmptyCount = lines.reduce(0) { $0 + ($1.text.isEmpty ? 0 : 1) }
-        if !embedded.isEmpty && embedded.count * 2 >= max(1, nonEmptyCount) {
+        if !embedded.isEmpty && embedded.count >= max(1, nonEmptyCount) {
             store.set(embedded, for: cacheKey)
             return LyricsTranslationResult(translations: embedded, succeeded: true)
         }
 
         // Pre-flight offline language check (<1 ms): skip network request when the song is already
         // wholly in the user's target language.
-        if isTrackAlreadyInTargetLanguage(lines: lines, targetBase: targetBase) {
-            store.set([:], for: cacheKey)
-            return LyricsTranslationResult(translations: [:], succeeded: true)
+        if targetBase != "zh", isTrackAlreadyInTargetLanguage(lines: lines, targetBase: targetBase) {
+            store.set(embedded, for: cacheKey)
+            return LyricsTranslationResult(translations: embedded, succeeded: true)
         }
 
         // Collect deduplicated unique source strings from both lead and backing vocals.
@@ -293,8 +302,9 @@ public enum LyricsTranslator {
             }
         }
 
-        store.set(output, for: cacheKey)
-        return LyricsTranslationResult(translations: output, succeeded: true)
+        let complete = !Task.isCancelled && uniqueTexts.allSatisfy { translatedMap[$0]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false }
+        if complete { store.set(output, for: cacheKey) }
+        return LyricsTranslationResult(translations: output, succeeded: complete)
     }
 
     private static func normalizeLookupKey(_ raw: String) -> String {
@@ -316,7 +326,11 @@ public enum LyricsTranslator {
         for line in lines where !line.embeddedTranslations.isEmpty {
             let candidate = line.embeddedTranslations[exactKey]
                 ?? line.embeddedTranslations.first(where: { key, _ in
-                    !key.isEmpty && (key == baseKey || key.hasPrefix("\(baseKey)-"))
+                    if baseKey == "zh" {
+                        let script = exactKey == "zh-tw" ? "zh-hant" : "zh-hans"
+                        return key == script || key.hasPrefix(script + "-")
+                    }
+                    return !key.isEmpty && (key == baseKey || key.hasPrefix("\(baseKey)-"))
                 })?.value
                 ?? line.embeddedTranslations[""]
             if let raw = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),

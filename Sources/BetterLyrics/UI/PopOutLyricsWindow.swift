@@ -14,6 +14,7 @@ enum PopOutStashEdge: String, Equatable, Sendable {
 @MainActor
 @Observable
 final class PopOutPresentationState {
+    var surfaceVisible = false
     var stashedEdge: PopOutStashEdge?
     var isHoveringStashTab = false
 }
@@ -491,14 +492,14 @@ final class PopOutDragController {
         let overhangThreshold = frame.width * (holdFree ? 0.45 : 0.28)
 
         let leftOverhang = full.minX - frame.minX
-        if !hasAdjacentScreen(from: screen, side: .left) {
+        if !hasAdjacentScreen(from: screen, side: .left, at: frame.midY) {
             if leftOverhang >= overhangThreshold || (!holdFree && leftOverhang >= 12 && velocity.x <= -380) {
                 return .left
             }
         }
 
         let rightOverhang = frame.maxX - full.maxX
-        if !hasAdjacentScreen(from: screen, side: .right) {
+        if !hasAdjacentScreen(from: screen, side: .right, at: frame.midY) {
             if rightOverhang >= overhangThreshold || (!holdFree && rightOverhang >= 12 && velocity.x >= 380) {
                 return .right
             }
@@ -507,11 +508,11 @@ final class PopOutDragController {
         return nil
     }
 
-    private func hasAdjacentScreen(from screen: NSScreen, side: PopOutStashEdge) -> Bool {
+    private func hasAdjacentScreen(from screen: NSScreen, side: PopOutStashEdge, at y: CGFloat) -> Bool {
         let f = screen.frame
         for other in NSScreen.screens where other != screen {
             let o = other.frame
-            let verticalOverlap = o.maxY > f.minY + 10 && o.minY < f.maxY - 10
+            let verticalOverlap = o.minY <= y && y < o.maxY
             guard verticalOverlap else { continue }
             switch side {
             case .left:
@@ -1185,6 +1186,7 @@ final class PopOutLyricsWindowController: NSObject, NSWindowDelegate {
     private func syncVisibility(_ visible: Bool) {
         guard visible != isRegisteredVisible, let droplet else { return }
         isRegisteredVisible = visible
+        presentationState.surfaceVisible = visible
         if visible {
             droplet.controller.registerVisibleSurface(surfaceToken, isShelfWidget: false)
         } else {
@@ -1276,7 +1278,7 @@ private struct PopOutLyricsContentView: View {
                             song: droplet.controller.song,
                             browseState: browseState,
                             interactionFeedback: interactionFeedback,
-                            isOpen: droplet.isPopOutOpen && stashedEdge == nil,
+                            isOpen: presentationState.surfaceVisible && stashedEdge == nil,
                             inkBase: nil,
                             fontScale: droplet.popOutLyricFontSize / LyricsLayout.fontSize,
                             dragController: dragController,
@@ -1299,7 +1301,7 @@ private struct PopOutLyricsContentView: View {
                             song: droplet.controller.song,
                             browseState: browseState,
                             interactionFeedback: interactionFeedback,
-                            isOpen: droplet.isPopOutOpen && stashedEdge == nil,
+                            isOpen: presentationState.surfaceVisible && stashedEdge == nil,
                             inkBase: nil,
                             fontScale: droplet.popOutLyricFontSize / LyricsLayout.fontSize,
                             dragController: dragController,
@@ -1371,6 +1373,7 @@ private struct PopOutLyricsContentView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Show Better Lyrics")
+        .accessibilityAction { dragController.unstash() }
         .accessibilityAddTraits(.isButton)
     }
 
@@ -1621,6 +1624,7 @@ private struct PopOutCircleButton: View {
         .animation(.easeOut(duration: 0.08), value: isPressed)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(helpText)
+        .accessibilityAction { action() }
         .accessibilityAddTraits(.isButton)
     }
 }

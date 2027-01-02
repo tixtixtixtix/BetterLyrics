@@ -258,10 +258,8 @@ public enum LyricsState: Equatable, Sendable {
     private static func effectiveEnd(of line: LyricLine, nextStart: Double?) -> Double? {
         let explicit = max(line.end ?? 0, line.background?.end ?? 0)
         if explicit > 0 { return explicit }
-        if let spanEnd = max(line.spans.last?.end ?? 0, line.background?.spans.last?.end ?? 0) as Double?,
-           spanEnd > line.start {
-            return spanEnd
-        }
+        let spanEnd = max(line.spans.last?.end ?? 0, line.background?.spans.last?.end ?? 0)
+        if spanEnd > line.start { return spanEnd }
         // Plain LRC lines without explicit end timestamps: only infer a break on genuinely long gaps (>= 8s).
         if let nextStart, nextStart - line.start >= 8.0 {
             return line.start + 3.5
@@ -285,7 +283,16 @@ public enum LyricsState: Equatable, Sendable {
         }
         guard found >= 0 else { return nil }
         let nextStart: Double? = (found + 1 < lines.count) ? lines[found + 1].start : nil
-        if let end = Self.effectiveEnd(of: lines[found], nextStart: nextStart) {
+        // A short interjection can end before the lead it overlaps. Keep the release
+        // grace period on the last voice to finish, not the last voice to start.
+        if var end = Self.effectiveEnd(of: lines[found], nextStart: nextStart) {
+            if t >= end {
+                for i in (0..<found).reversed() {
+                    guard let priorEnd = Self.effectiveEnd(of: lines[i], nextStart: nil) else { continue }
+                    if priorEnd > t { return i }
+                    if priorEnd > end { found = i; end = priorEnd }
+                }
+            }
             if let nextStart {
                 if t > end + 0.85, nextStart - end >= 4.0 { return nil }
             } else if t > end + 3.5 {
@@ -315,9 +322,8 @@ public enum LyricsState: Equatable, Sendable {
 
         // Mid-song instrumental break between lines[nextIdx - 1] and lines[nextIdx]
         guard let nextIdx = lines.firstIndex(where: { $0.start > t }), nextIdx > 0 else { return nil }
-        let prev = lines[nextIdx - 1]
         let next = lines[nextIdx]
-        guard let prevEnd = Self.effectiveEnd(of: prev, nextStart: next.start),
+        guard let prevEnd = lines[..<nextIdx].lazy.compactMap({ Self.effectiveEnd(of: $0, nextStart: next.start) }).max(),
               next.start - prevEnd >= 4.0 else {
             return nil
         }
@@ -341,9 +347,9 @@ public enum LyricsState: Equatable, Sendable {
         let latestStart = lines[latest].start
         var result: Set<Int> = [latest]
         var i = latest - 1
-        while i >= 0, latest - i <= 6 {
+        while i >= 0 {
             let line = lines[i]
-            let explicitEnd = max(line.end ?? 0, line.background?.end ?? 0)
+            let explicitEnd = Self.effectiveEnd(of: line, nextStart: nil) ?? 0
             if line.start <= t, explicitEnd > latestStart + 0.05, t < explicitEnd {
                 result.insert(i)
             }
@@ -405,14 +411,20 @@ public enum LyricsState: Equatable, Sendable {
                     consider(end + 3.5 - lead)
                 }
             }
-            // Explicit end times of currently overlapping prior lines (at most 6 back).
+            if let end = Self.effectiveEnd(of: lines[found], nextStart: nil) { consider(end - lead) }
+            // Include sustained vocals across several interjections.
             let latestStart = lines[found].start
             var i = found - 1
-            while i >= 0, found - i <= 6 {
+            while i >= 0 {
                 let line = lines[i]
-                let explicitEnd = max(line.end ?? 0, line.background?.end ?? 0)
+                let explicitEnd = Self.effectiveEnd(of: line, nextStart: nil) ?? 0
                 if explicitEnd > latestStart + 0.05 {
                     consider(explicitEnd - lead)
+                    if let nextStart {
+                        if nextStart - explicitEnd >= 4 { consider(explicitEnd + 0.85 - lead) }
+                    } else {
+                        consider(explicitEnd + 3.5 - lead)
+                    }
                 }
                 i -= 1
             }
@@ -558,8 +570,7 @@ public final class LyricsLayout {
     }
 
     // Bounded multi-entry caches so simultaneous shelf widget + pop-out + mini player widths never thrash each other.
-    private static var cacheOrder: [String] = []
-    private static var cacheEntries: [String: LyricsLayout] = [:]
+    // The revisionless public overload cannot identify content cheaply.
     private static var revCacheOrder: [RevisionCacheKey] = []
     private static var revCacheEntries: [RevisionCacheKey: LyricsLayout] = [:]
 
@@ -624,12 +635,7 @@ public final class LyricsLayout {
         translationWeight: LyricFontWeightOption = .medium
     ) -> LyricsLayout {
         let bucketWidth = max(80, width.rounded())
-        let scaleBucket = Int((fontScale * 100).rounded())
-        let bgScaleBucket = Int((bgScale * 100).rounded())
-        let trScaleBucket = translations.isEmpty ? 0 : Int((translationScale * 100).rounded())
-        let trWeightRaw = translations.isEmpty ? -1 : translationWeight.rawValue
-        let key = "\(Int(bucketWidth))|\(scaleBucket)|\(bgScaleBucket)|\(weight.rawValue)|\(trScaleBucket)|\(trWeightRaw)|\(translations.count)|\(lines.count)|\(lines.first?.text ?? "")|\(lines.last?.text ?? "")|\(lines.last?.start ?? 0)"
-        if let hit = cacheEntries[key] { return hit }
+        // Avoid reusing another song that happens to share the first and last lines.
         let built = LyricsLayout(
             lines: lines,
             width: bucketWidth,
@@ -640,12 +646,6 @@ public final class LyricsLayout {
             translationScale: translationScale,
             translationWeight: translationWeight
         )
-        if cacheOrder.count >= 20, let oldest = cacheOrder.first {
-            cacheOrder.removeFirst()
-            cacheEntries.removeValue(forKey: oldest)
-        }
-        cacheOrder.append(key)
-        cacheEntries[key] = built
         return built
     }
 
@@ -1421,6 +1421,7 @@ public enum LyricsClient {
         func set(_ state: LyricsState, for key: String) -> LyricsState {
             lock.lock()
             defer { lock.unlock() }
+            guard !Task.isCancelled else { return state }
             if storage.count > 64 { storage.removeAll() }
             storage[key] = state
             return state
@@ -1441,9 +1442,12 @@ public enum LyricsClient {
         return URLSession(configuration: config)
     }()
 
-    public static func cacheKey(title: String, artist: String, videoID: String?) -> String {
-        "\(videoID ?? "")|\(cleanMediaText(title).lowercased())|\(cleanLookupArtist(artist).lowercased())"
+    public static func cacheKey(title: String, artist: String, videoID: String?, album: String = "", duration: Double = 0) -> String {
+        [videoID ?? "", title, artist, album, String(duration.rounded())].map { "\($0.utf8.count):\($0)" }.joined()
     }
+
+    static func cached(key: String) -> LyricsState? { cache.get(key) }
+    static func clearCache(key: String) { cache.remove(key) }
 
     public static func cached(title: String, artist: String, videoID: String?) -> LyricsState? {
         cache.get(cacheKey(title: title, artist: artist, videoID: videoID))
@@ -1494,7 +1498,7 @@ public enum LyricsClient {
         videoID: String?,
         bypassCache: Bool = false
     ) async -> LyricsState {
-        let key = cacheKey(title: title, artist: artist, videoID: videoID)
+        let key = cacheKey(title: title, artist: artist, videoID: videoID, album: album, duration: duration)
         if !bypassCache, let hit = cache.get(key) { return hit }
 
         let cleanedTitle = cleanMediaText(title)
@@ -1571,7 +1575,7 @@ public enum LyricsClient {
         }
 
         if let best { return cache.set(best.state, for: key) }
-        return cache.set(.unavailable, for: key)
+        return .unavailable // A timeout or cancellation is not an authoritative negative.
     }
 
     // MARK: Providers
@@ -1786,6 +1790,7 @@ public enum LyricsClient {
                 return Candidate(state: lrc, duration: knownDuration, priority: priority)
             }
         }
+        guard !trimmed.hasPrefix("<") else { return nil }
         return parsePlain(trimmed, credit: credit).map {
             Candidate(state: $0, duration: knownDuration, priority: priority)
         }
@@ -1808,17 +1813,27 @@ public enum LyricsClient {
         return mins * 60 + secs + frac
     }
 
-    private static func parseEnhancedSpans(_ body: String, fallbackEnd: Double) -> (String, [LyricSpan]) {
+    private static func parseEnhancedSpans(_ body: String, lineStart: Double, fallbackEnd: Double) -> (String, [LyricSpan]) {
         let ns = body as NSString
         let tags = wordTagRegex.matches(in: body, range: NSRange(location: 0, length: ns.length))
         guard !tags.isEmpty else { return (body, []) }
         var spans: [LyricSpan] = []
-        var clean = ""
+        let prefix = ns.substring(to: tags[0].range.location)
+        var clean = prefix
+        let firstTime = parseTagTime(ns, match: tags[0])
+        let leading = prefix.trimmingCharacters(in: .whitespaces)
+        if !leading.isEmpty {
+            spans.append(LyricSpan(start: min(lineStart, firstTime), end: max(lineStart + 0.05, firstTime), text: leading, trailingSpace: prefix.last?.isWhitespace == true))
+        }
         for i in 0..<tags.count {
             let start = parseTagTime(ns, match: tags[i])
             let textStart = tags[i].range.location + tags[i].range.length
             let textEnd = i + 1 < tags.count ? tags[i + 1].range.location : ns.length
             let rawChunk = ns.substring(with: NSRange(location: textStart, length: max(0, textEnd - textStart)))
+            if rawChunk.first?.isWhitespace == true, let prior = spans.last, !prior.trailingSpace {
+                spans[spans.count - 1] = LyricSpan(start: prior.start, end: prior.end, text: prior.text, trailingSpace: true)
+                clean += " "
+            }
             let hasTrailing = rawChunk.last?.isWhitespace == true
             let word = rawChunk.trimmingCharacters(in: .whitespaces)
             guard !word.isEmpty else { continue }
@@ -1845,12 +1860,13 @@ public enum LyricsClient {
         entries.sort { $0.0 < $1.0 }
         let lines = entries.enumerated().map { i, item in
             let nextStart = i + 1 < entries.count ? entries[i + 1].0 : nil
-            let (cleanText, spans) = parseEnhancedSpans(item.1, fallbackEnd: nextStart ?? item.0 + 3)
-            let split = splitBracketedLyrics(text: cleanText, spans: spans, existingBackground: nil, start: item.0, end: nextStart)
+            let (cleanText, spans) = parseEnhancedSpans(item.1, lineStart: item.0, fallbackEnd: nextStart ?? item.0 + 3)
+            let lineEnd = spans.last?.end ?? nextStart.map { $0 - item.0 >= 8 ? item.0 + 3.5 : $0 }
+            let split = splitBracketedLyrics(text: cleanText, spans: spans, existingBackground: nil, start: item.0, end: lineEnd)
             return LyricLine(
                 id: i,
                 start: item.0,
-                end: nextStart,
+                end: lineEnd,
                 text: split.mainText,
                 spans: split.mainSpans,
                 isBackgroundOnly: split.isBackgroundOnly,
@@ -1929,7 +1945,7 @@ private final class TTMLParser: NSObject, XMLParserDelegate {
         let parser = XMLParser(data: data)
         let delegate = TTMLParser()
         parser.delegate = delegate
-        parser.parse()
+        guard parser.parse(), parser.parserError == nil else { return ([], nil) }
         let lines = delegate.finalizeLines()
         return (lines, delegate.bodyDuration)
     }
@@ -2229,8 +2245,8 @@ private final class TTMLParser: NSObject, XMLParserDelegate {
         }
         let text = spanBuffer.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         if !text.isEmpty {
-            let end = spanEnd ?? (spanBegin + 0.35)
-            target.append(LyricSpan(start: spanBegin, end: max(spanBegin + 0.05, end), text: text, trailingSpace: hadTrailing))
+            let end = spanEnd ?? spanBegin
+            target.append(LyricSpan(start: spanBegin, end: end, text: text, trailingSpace: hadTrailing))
         }
         spanBuffer = ""
     }
@@ -2239,16 +2255,23 @@ private final class TTMLParser: NSObject, XMLParserDelegate {
         guard !raw.isEmpty else { return [] }
         return raw.enumerated().map { i, span in
             let nextStart = i + 1 < raw.count ? raw[i + 1].start : lineEnd
-            let end = span.end > span.start ? span.end : max(span.start + 0.25, nextStart ?? (span.start + 0.35))
+            let end = span.end > span.start ? span.end : max(span.start + 0.05, nextStart ?? (span.start + 0.35))
             return LyricSpan(start: span.start, end: end, text: span.text, trailingSpace: i + 1 < raw.count ? span.trailingSpace : false)
         }
     }
 
     private static func parseTime(_ raw: String) -> Double? {
+        guard let value = parseRawTime(raw), value.isFinite, (0...360_000).contains(value) else { return nil }
+        return value
+    }
+
+    private static func parseRawTime(_ raw: String) -> Double? {
         let s = raw.trimmingCharacters(in: .whitespaces)
         if s.hasSuffix("ms") { return Double(s.dropLast(2)).map { $0 / 1000 } }
         if s.hasSuffix("s") { return Double(s.dropLast(1)) }
-        let parts = s.split(separator: ":").compactMap { Double($0) }
+        let fields = s.split(separator: ":", omittingEmptySubsequences: false)
+        let parts = fields.compactMap { Double($0) }
+        guard fields.count == parts.count else { return nil }
         switch parts.count {
         case 1: return parts[0]
         case 2: return parts[0] * 60 + parts[1]

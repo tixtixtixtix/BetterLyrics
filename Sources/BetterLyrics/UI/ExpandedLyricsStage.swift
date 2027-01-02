@@ -55,7 +55,7 @@ struct StageClockTrigger: Equatable {
 
     @MainActor init(song: LyricsPlaybackModel, isOpen: Bool) {
         self.isOpen = isOpen
-        isPlaying = isOpen && song.isPlaying
+        isPlaying = isOpen && song.clockRunning
         playbackRate = isOpen ? song.playbackRate : 1
         length = isOpen ? song.length : 0
         lyricsRevision = song.lyricsRevision
@@ -79,16 +79,20 @@ final class LyricsStageClock {
     var focus: Int = 0
     var interlude: InstrumentalInterlude?
     var backingThrough: Double?
-    @ObservationIgnored var hasSynced = false
+    var hasSynced = false
     @ObservationIgnored private var backingStarts: [Double] = []
     @ObservationIgnored private var backingRevision: Int?
 
     @ObservationIgnored private var wakeItem: DispatchWorkItem?
     @ObservationIgnored private var scheduledGeneration = 0
+    @ObservationIgnored private var needsResyncOnAppear = false
+    @ObservationIgnored private var activeDriverID: UUID?
 
-    func sync(song: LyricsPlaybackModel, isOpen: Bool, animateBacking: Bool = false) {
+    func sync(song: LyricsPlaybackModel, isOpen: Bool, animateBacking: Bool = false, driverID: UUID? = nil) {
+        if let driverID { activeDriverID = driverID }
         cancel()
-        hasSynced = true
+        needsResyncOnAppear = false
+        if !hasSynced { hasSynced = true }
         guard case .loaded(let lines, true, _) = song.lyrics, !lines.isEmpty else {
             if !activeSet.isEmpty { activeSet = [] }
             if focus != 0 { focus = 0 }
@@ -128,7 +132,7 @@ final class LyricsStageClock {
             backingThrough = nil
         }
 
-        guard isOpen, song.isPlaying, song.length <= 0 || pos < song.length else { return }
+        guard isOpen, song.clockRunning, song.length <= 0 || pos < song.length else { return }
         let nextLine = song.lyrics.nextTransitionTime(after: pos)
         let nextTime = min(nextLine ?? .infinity, nextBacking ?? .infinity)
         guard nextTime.isFinite, song.length <= 0 || nextTime <= song.length else { return }
@@ -140,7 +144,7 @@ final class LyricsStageClock {
         let gen = scheduledGeneration
         let item = DispatchWorkItem { [weak self, weak song] in
             guard let self, let song, self.scheduledGeneration == gen else { return }
-            self.sync(song: song, isOpen: isOpen, animateBacking: song.isPlaying)
+            self.sync(song: song, isOpen: isOpen, animateBacking: song.isPlaying, driverID: driverID)
         }
         wakeItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
@@ -151,6 +155,17 @@ final class LyricsStageClock {
         wakeItem?.cancel()
         wakeItem = nil
     }
+
+    func suspend(driverID: UUID? = nil) {
+        if let driverID, let activeDriverID, activeDriverID != driverID { return }
+        cancel()
+        needsResyncOnAppear = true
+    }
+
+    func resumeIfSuspended(song: LyricsPlaybackModel, isOpen: Bool, driverID: UUID) {
+        guard needsResyncOnAppear || activeDriverID != driverID else { return }
+        sync(song: song, isOpen: isOpen, driverID: driverID)
+    }
 }
 
 /// A drift correction should reschedule the next boundary, not rebuild the
@@ -159,13 +174,17 @@ private struct StageClockDriver: View {
     let song: LyricsPlaybackModel
     let isOpen: Bool
     let clock: LyricsStageClock
+    @State private var driverID = UUID()
 
     var body: some View {
         Color.clear
-            .onChange(of: StageClockTrigger(song: song, isOpen: isOpen), initial: true) { old, next in
-                clock.sync(song: song, isOpen: isOpen, animateBacking: next.continuesPlayback(from: old))
+            .onAppear {
+                clock.resumeIfSuspended(song: song, isOpen: isOpen, driverID: driverID)
             }
-            .onDisappear { clock.cancel() }
+            .onChange(of: StageClockTrigger(song: song, isOpen: isOpen), initial: true) { old, next in
+                clock.sync(song: song, isOpen: isOpen, animateBacking: next.continuesPlayback(from: old), driverID: driverID)
+            }
+            .onDisappear { clock.suspend(driverID: driverID) }
     }
 }
 
@@ -212,7 +231,11 @@ struct ExpandedLyricsStage: View {
     }
 
     var body: some View {
-        Group {
+        // Use a real container (`ZStack`), not `Group`, so `.background { StageClockDriver(...) }`
+        // mounts once instead of being distributed onto each `switch song.lyrics` branch (where
+        // an animated `.loading` -> `.loaded` crossfade would run the dying branch's `.onDisappear`
+        // 0.34 s later and cancel the shared `stageClock` wake timer).
+        ZStack(alignment: .topLeading) {
             if !song.hasTrack {
                 let _ = geometryState.clear()
                 VStack(spacing: 6) {
@@ -255,6 +278,7 @@ struct ExpandedLyricsStage: View {
         .frame(width: stageWidth, height: stageHeight, alignment: .topLeading)
         .background {
             StageClockDriver(song: song, isOpen: isOpen, clock: stageClock)
+                .onChange(of: song.lyricsRevision) { _, _ in browseState.resetLyricsBrowse(animated: false) }
         }
     }
 
@@ -286,19 +310,28 @@ struct ExpandedLyricsStage: View {
         let fadeHeight = edgeFadeHeight
         let creditFooterExtra: CGFloat = credit != nil ? 44 : 0
         let usesBackingReveal = synced && song.revealsBackingVocals
-        let backingThrough = stageClock.hasSynced ? stageClock.backingThrough : song.position(at: .now)
+        // Always read `stageClock`'s observable properties unconditionally when synced so SwiftUI
+        // registers observation on the very first render even before `StageClockDriver` runs its
+        // initial `sync(...)` (short-circuiting on `hasSynced` would skip tracking).
+        let clockHasSynced = synced ? stageClock.hasSynced : false
+        let clockActiveSet = synced ? stageClock.activeSet : []
+        let clockFocus = synced ? stageClock.focus : 0
+        let clockInterlude = synced ? stageClock.interlude : nil
+        let clockBackingThrough = usesBackingReveal ? stageClock.backingThrough : nil
+
+        let backingThrough = clockHasSynced ? clockBackingThrough : song.position(at: .now)
         let backing = usesBackingReveal ? layout.backingVocalLayout(through: backingThrough) : BackingVocalLayout()
         let creditContentY = (layout.lines.last.map { $0.originY + $0.height } ?? LyricsLayout.topPadding)
             - backing.removedHeight + 22
 
         let activeSet: Set<Int> = synced
-            ? (stageClock.hasSynced ? stageClock.activeSet : song.lyrics.activeIndices(at: song.position(at: .now)))
+            ? (clockHasSynced ? clockActiveSet : song.lyrics.activeIndices(at: song.position(at: .now)))
             : []
         let rawFocus: Int = synced
-            ? (stageClock.hasSynced ? stageClock.focus : (song.lyrics.focusIndex(at: song.position(at: .now)) ?? 0))
+            ? (clockHasSynced ? clockFocus : (song.lyrics.focusIndex(at: song.position(at: .now)) ?? 0))
             : 0
         let activeInterlude: InstrumentalInterlude? = synced
-            ? (stageClock.hasSynced ? stageClock.interlude : song.lyrics.instrumentalInterlude(at: song.position(at: .now)))
+            ? (clockHasSynced ? clockInterlude : song.lyrics.instrumentalInterlude(at: song.position(at: .now)))
             : nil
         let focus = synced ? min(rawFocus, max(0, layout.lines.count - 1)) : 0
         let dotsRowH: CGFloat = max(10, (dotsConfig.maxDotSize * (1.0 + CGFloat(dotsConfig.pulseIntensity)) + dotsConfig.verticalPadding * 2).rounded())
@@ -388,7 +421,7 @@ struct ExpandedLyricsStage: View {
                 .transition(.opacity)
             }
 
-            ForEach(visible, id: \.self) { idx in
+            ForEach(visible.clamped(to: lines.indices), id: \.self) { idx in
                 let line = lines[idx]
                 let placed = layout.lines[idx]
                 let isCurrent = activeSet.contains(line.id)
@@ -1076,7 +1109,7 @@ private struct WordSyncedBlockView: View {
         // Inactive rows intentionally skip reading `isPlaying`, `playbackRate`, `seekRevision`, and
         // `clockRevision` so playback ticks/seeks/pauses only update the active lyric block(s).
         let live = isCurrent && isOpen
-        let isPlaying = live && song.isPlaying
+        let isPlaying = live && song.clockRunning
         let playbackRate = live ? song.playbackRate : 1.0
         let syncToken = live ? (song.seekRevision &* 31 &+ song.clockRevision) : 0
         let wordWaveConfig = song.renderedWordWaveConfig
@@ -1936,7 +1969,7 @@ private final class WordSyncedBlockNSView: NSView {
                     let rawT = min(1.0, max(0.0, (dur - minDur) / 2.0))
                     let growth = 0.22 + 0.78 * pow(rawT, 0.78)
                     out.append(BeltedWordSpec(
-                        wordIndex: out.count,
+                        wordIndex: group[0].index,
                         spanIndices: group.map(\.index),
                         spans: group.map(\.span),
                         rect: rect,
@@ -2643,7 +2676,7 @@ struct InstrumentalProgressDotsView: View {
             config: config,
             cgColor: cgColor,
             isOpen: isOpen,
-            isPlaying: shouldAnimate && song.isPlaying,
+            isPlaying: shouldAnimate && song.clockRunning,
             playbackRate: shouldAnimate ? song.playbackRate : 1,
             syncToken: syncToken
         )

@@ -334,7 +334,11 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
         case .followMacOS: ProcessInfo.processInfo.isLowPowerModeEnabled
         }
         let options: Set<LowPowerOption> = active ? Set(LowPowerOption.allCases.filter { isLowPowerOptionEnabled($0) }) : []
+        let wasStill = controller.song.lowPowerOptions.contains(.staticArtwork)
         if controller.song.lowPowerOptions != options { controller.song.lowPowerOptions = options }
+        if wasStill && !options.contains(.staticArtwork) {
+            controller.animatedArtworkPreferenceDidChange(enabled: animatedAlbumArtEnabled)
+        }
         if isLowPowerModeActive != active { isLowPowerModeActive = active }
     }
 
@@ -400,6 +404,9 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
     }
 
     // MARK: - Actions
+
+    func closeMiniPlayer() { miniPlayerController?.close() }
+    func closePopOut() { popOutController?.close() }
 
     public func togglePopOutWindow() {
         popOutController?.toggle()

@@ -944,7 +944,8 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
             presentationState.morphLevel = base + (grow ? 0.34 : -0.34)
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.11) { [weak self] in
-            guard let self, !self.isInteractiveGestureActive else { return }
+            guard let self, self.isUserEnabled, !self.isInteractiveGestureActive,
+                  self.presentationState.sizeTier.morphTarget == base else { return }
             withAnimation(MiniPlayerMotion.elasticSnapBack) {
                 self.presentationState.morphLevel = base
             }
@@ -1237,7 +1238,7 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
             let right = card.maxX - screen.frame.maxX
             let side: PopOutStashEdge = left > right ? .left : .right
             overhang = max(left, right)
-            if overhang > 0, !hasAdjacentScreen(from: screen, side: side) { edge = side }
+            if overhang > 0, !hasAdjacentScreen(from: screen, side: side, at: card.midY) { edge = side }
         }
         let rect = edge.map { stashLayout.stage(aroundBody: card, edge: $0) } ?? card
         if presentationState.stashPreviewEdge != edge {
@@ -1515,13 +1516,13 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         let projected = holdFree ? 0 : min(180, max(-180, velocity.x * 0.15))
 
         let leftOverhang = full.minX - rect.minX
-        if !hasAdjacentScreen(from: screen, side: .left) {
+        if !hasAdjacentScreen(from: screen, side: .left, at: rect.midY) {
             if leftOverhang > 0 && leftOverhang - projected >= overhangThreshold {
                 return .left
             }
         }
         let rightOverhang = rect.maxX - full.maxX
-        if !hasAdjacentScreen(from: screen, side: .right) {
+        if !hasAdjacentScreen(from: screen, side: .right, at: rect.midY) {
             if rightOverhang > 0 && rightOverhang + projected >= overhangThreshold {
                 return .right
             }
@@ -1529,11 +1530,11 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         return nil
     }
 
-    private func hasAdjacentScreen(from screen: NSScreen, side: PopOutStashEdge) -> Bool {
+    private func hasAdjacentScreen(from screen: NSScreen, side: PopOutStashEdge, at y: CGFloat) -> Bool {
         let f = screen.frame
         for other in NSScreen.screens where other != screen {
             let o = other.frame
-            guard o.maxY > f.minY + 10 && o.minY < f.maxY - 10 else { continue }
+            guard o.minY <= y && y < o.maxY else { continue }
             switch side {
             case .left: if abs(o.maxX - f.minX) <= 8 { return true }
             case .right: if abs(o.minX - f.maxX) <= 8 { return true }
@@ -2460,6 +2461,7 @@ private extension MiniPlayerMorphStage {
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel("Open \(song.sourceApp?.displayName ?? "music app")")
                     .accessibilityAddTraits(.isButton)
+                    .accessibilityAction { droplet.controller.openActivePlayerApp() }
                 }
 
                 // Expanded Lyric / Up Next Middle Region (Pure GPU opacity + micro-slide, synced from Frame 0!)
@@ -2482,7 +2484,7 @@ private extension MiniPlayerMorphStage {
                                 onSeek: { droplet.controller.seek(to: $0) }
                             )
                             .padding(.horizontal, 4 * sc)
-                        } else {
+                        } else if submode == .upNext {
                             upNextQueueView(scale: sc)
                         }
                     }
@@ -2974,7 +2976,7 @@ private extension MiniPlayerMorphStage {
         let refreshKey = QueueRefreshKey(isVisible: isLiveActive, source: song.sourceApp, trackID: song.videoID,
                                          title: song.title, artist: song.artist, album: song.album)
         VStack(alignment: .leading, spacing: 7 * sc) {
-            Text("Playing Next")
+            Text(song.sourceApp == .music ? "Current playlist · in order" : "Playing next")
                 .font(.system(size: 11 * sc, weight: .semibold))
                 .foregroundStyle(Color.white.opacity(0.64))
                 .blendMode(.plusLighter)
@@ -3012,7 +3014,7 @@ private extension MiniPlayerMorphStage {
                         .font(.system(size: 20 * sc, weight: .medium))
                         .foregroundStyle(Color.white.opacity(0.48))
                         .blendMode(.plusLighter)
-                    Text("No upcoming tracks")
+                    Text(song.queueUnavailable ? "Track list unavailable in this player" : (song.sourceApp == .music ? "No more playlist tracks" : "No upcoming tracks"))
                         .font(.system(size: 12.5 * sc, weight: .medium))
                         .foregroundStyle(Color.white.opacity(0.65))
                         .blendMode(.plusLighter)
@@ -3030,7 +3032,16 @@ private extension MiniPlayerMorphStage {
                                 onPlay: { droplet.controller.playQueueItem(item) },
                                 onOpenPlayer: { droplet.controller.openActivePlayerApp() },
                                 onRefresh: { droplet.controller.refreshQueue() },
-                                onRemove: { droplet.controller.removeFromQueue(item) }
+                                onRemove: {
+                                    Task { @MainActor in
+                                        guard await DropletConfirmationDialog.confirm(
+                                            title: "Remove all copies of this track?",
+                                            message: "Every queued copy of \(item.title) will be removed, except the currently playing entry.",
+                                            confirmTitle: "Remove all copies", symbol: "trash"
+                                        ) else { return }
+                                        droplet.controller.removeFromQueue(item)
+                                    }
+                                }
                             )
                         }
                     }
@@ -3119,7 +3130,7 @@ private struct UpNextTrackRow: View {
                     .frame(width: 22 * scale, height: 22 * scale)
                     .overlay {
                         MiniPlayerClickCatcher(
-                            helpText: "Remove from queue",
+                            helpText: "Remove all queued copies…",
                             isEnabled: true,
                             onHoverChanged: { _ in },
                             onPressChanged: { _ in },

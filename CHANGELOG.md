@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.6.1] - 2027-01-02
+
+- Isolated lyric layouts and translations across tracks, corrected overlapping vocal timing, and improved LRC and TTML parsing.
+- Added bounded retries for missing lyrics, translations and waveform startup. Kept cancelled requests and incomplete translations out of the cache.
+- Separated player polling, queue reads, artwork processing and transport commands. Improved clock correction, buffering behavior and track handoffs.
+- Made waveform publication nonblocking on lock contention and added ordered cleanup for partial tap startup and failed teardown.
+- Clarified playlist and queue behavior, added confirmation for removing duplicate tracks, and corrected floating-window controls, accessibility and low-power behavior.
+- Expanded the privacy disclosure and added offline regression checks.
+
 ## [1.3.4] - 2027-01-01
 
 - Improved contrast in the expanded mini player by choosing foreground colours separately for the title, waveform, timeline, and playback controls, including on bright tinted artwork.

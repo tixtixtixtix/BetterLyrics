@@ -200,7 +200,8 @@ struct BetterLyricsSettingsPane: View {
                 infoTip: mini ? "Hides when idle and returns when music resumes." : "Opens synced lyrics in a resizable window."
             ) {
                 Button(open ? "Close" : "Open") {
-                    if mini { droplet.toggleMiniPlayer() } else { droplet.togglePopOutWindow() }
+                    if mini { open ? droplet.closeMiniPlayer() : droplet.toggleMiniPlayer() }
+                    else { open ? droplet.closePopOut() : droplet.togglePopOutWindow() }
                 }
                 .dropletSettingsButton(prominent: !open)
             }
@@ -348,9 +349,9 @@ struct BetterLyricsSettingsPane: View {
 
     private func sourceSubtitle(for source: MediaSourceApp) -> String {
         switch source {
-        case .music: "Supports tap to seek, favorites and Up Next."
+        case .music: "Supports seeking, favorites and playlist order."
         case .spotify: "Supports tap to seek."
-        case .kaset, .kasetPlus: "Shows YouTube Music playback, likes and Up Next."
+        case .kaset, .kasetPlus: "Shows playback, likes and queue when supported."
         }
     }
 

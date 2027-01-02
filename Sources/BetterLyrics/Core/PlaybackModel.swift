@@ -289,6 +289,13 @@ public final class LyricsPlaybackModel {
     public var sourceApp: MediaSourceApp?
     public var isPlaying = false
     public var playbackRate = 1.0
+    var clockRunning: Bool { isPlaying && playbackRate > 0 }
+    private static var revision = 0
+    private static func nextRevision() -> Int {
+        revision &+= 1
+        return revision
+    }
+    var queueUnavailable = false
     public var length = 0.0
     public var canSeek = false
     public var isExplicit = false
@@ -313,10 +320,10 @@ public final class LyricsPlaybackModel {
     public var upNextQueue: [QueueTrackItem] = []
     public var isLoadingQueue = false
     public var lyrics: LyricsState = .idle {
-        didSet { lyricsRevision &+= 1 }
+        didSet { lyricsRevision = Self.nextRevision() }
     }
     public var translations: [Int: String] = [:] {
-        didSet { translationRevision &+= 1 }
+        didSet { translationRevision = Self.nextRevision() }
     }
     public var lyricFontWeight: LyricFontWeightOption = .bold
     public var bgLyricFontScale: CGFloat = 0.65
@@ -373,7 +380,7 @@ public final class LyricsPlaybackModel {
     }
 
     public var supportsQueue: Bool {
-        sourceApp?.supportsQueue ?? false
+        !queueUnavailable && (sourceApp?.supportsQueue ?? false)
     }
 
     public init() {}

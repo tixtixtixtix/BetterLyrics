@@ -224,7 +224,12 @@ enum TrackMediaExtras {
                 return (score, item)
             }.sorted { $0.score > $1.score }
 
-            let best = scored.first?.item
+            let matches = scored.filter { entry in
+                let name = normalizeMatch(cleanMediaText(entry.item.trackName ?? ""))
+                let performer = normalizeMatch(cleanMediaText(entry.item.artistName ?? ""))
+                return entry.score >= 50 && !name.isEmpty && name == normTitle && (normArtist.isEmpty || (!performer.isEmpty && (performer.contains(normArtist) || normArtist.contains(performer))))
+            }
+            let best = matches.first?.item
             let explicit = (best?.trackExplicitness?.lowercased() == "explicit")
             let artURL: URL? = best?.artworkUrl100.flatMap { raw in
                 let hiRes = raw
@@ -237,7 +242,7 @@ enum TrackMediaExtras {
             var animatedURL: URL?
             if includeMotionArtwork {
                 var seenCollectionIDs: Set<Int> = []
-                for entry in scored where entry.score >= 30 {
+                for entry in matches {
                     guard let cid = entry.item.collectionId,
                           let viewURL = entry.item.collectionViewUrl,
                           seenCollectionIDs.insert(cid).inserted else {
@@ -450,6 +455,16 @@ enum TrackMediaExtras {
         let image = NSImage(cgImage: thumbnail, size: .zero)
         queueThumbnailCache.setObject(image, forKey: key as NSString, cost: thumbnail.bytesPerRow * thumbnail.height)
         return image
+    }
+
+    private static let decodeQueue = DispatchQueue(label: "better-lyrics.artwork-decode", qos: .utility)
+
+    static func decodeArtwork(_ data: Data, key: String) async -> ResolvedArtwork? {
+        await withCheckedContinuation { continuation in
+            decodeQueue.async {
+                continuation.resume(returning: resolveArtwork(data: data, cacheKey: key))
+            }
+        }
     }
 
     static func resolveArtwork(data: Data, cacheKey: String) -> ResolvedArtwork? {

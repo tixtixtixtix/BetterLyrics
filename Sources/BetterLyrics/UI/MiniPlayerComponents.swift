@@ -426,7 +426,7 @@ final class AnimatedArtworkVideoNSView: NSView {
             p.preventsDisplaySleepDuringVideoPlayback = false
             p.actionAtItemEnd = .none
             endObserver = NotificationCenter.default.addObserver(
-                forName: .AVPlayerItemDidPlayToEndTime,
+                forName: AVPlayerItem.didPlayToEndTimeNotification,
                 object: item,
                 queue: .main
             ) { [weak self, weak p] _ in
@@ -663,7 +663,7 @@ struct MiniPlayerProgressBar: View {
     var body: some View {
         let _ = song.seekRevision
         let _ = progressTick
-        let isTicking = song.isPlaying && isActive && !isScrubbing
+        let isTicking = song.clockRunning && isActive && !isScrubbing
         let interval: Duration? = isTicking
             ? (song.lowPowerOptions.contains(.slowerTimeline) ? .seconds(1) : .milliseconds(250)) : nil
         let duration = max(0, song.length)
@@ -765,7 +765,7 @@ struct MiniPlayerProgressBar: View {
     }
 
     static func formatTime(_ seconds: Double) -> String {
-        guard seconds.isFinite && seconds >= 0 else { return "0:00" }
+        guard seconds.isFinite && seconds >= 0 && seconds <= Double(Int32.max) else { return "0:00" }
         let total = Int(seconds.rounded(.towardZero))
         let mins = total / 60
         let secs = total % 60
@@ -961,6 +961,7 @@ struct MiniPlayerGlyphButton: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(helpText)
         .accessibilityAddTraits(.isButton)
+        .accessibilityAction { if !isDisabled { action() } }
     }
 
     @ViewBuilder
@@ -1229,6 +1230,7 @@ struct MiniPlayerSideSlotButton: View {
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(helpText)
             .accessibilityAddTraits(.isButton)
+            .accessibilityAction { if !isDisabled { onTrigger(activeAction) } }
         }
     }
 }

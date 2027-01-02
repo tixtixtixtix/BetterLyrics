@@ -38,11 +38,14 @@ Preview plays a silent sample using the current song’s lyrics when available. 
 
 ## Privacy
 
-- **Network (`network-client`).** Sends only the active song title, artist, album, duration, and (for Kaset / KasetPlus) YouTube video ID to `unison.betterlyrics.org`, `api.betterlyrics.org`, `lyrics-api.boidu.dev`, `lyricsplus.binimum.org`, and `lrclib.net` to look up lyrics.
-- **Automation (`apple-events`).** Queries running music players (Apple Music, Spotify, Kaset, and KasetPlus) for active track metadata and playback position, and sends seek commands when you click a lyric line.
-- **Shelf (`shelf-read`, `shelf-write`).** Pauses polling and animations whenever the shelf is closed, and optionally holds the shelf open while watching lyrics.
+- **Network (`network-client`).** Sends the active song title, artist, album, duration, and (for Kaset / KasetPlus) YouTube video ID to `unison.betterlyrics.org`, `api.betterlyrics.org`, `lyrics-api.boidu.dev`, `lyricsplus.binimum.org`, and `lrclib.net` to look up lyrics.
+- **Translations.** Translations are enabled by default. When embedded translations are missing, lyric text and language information may be sent to Google Translate or MyMemory. Turn off translations in Lyrics settings to disable these requests.
+- **Artwork.** Track metadata may be sent to iTunes Search for artwork and explicit labels. Artwork and motion previews may be retrieved from Apple Music and player-provided URLs.
+- **Live waveform.** The waveform analyzes system audio locally, including audio from other apps. Audio samples are not uploaded. Select the preset waveform in Low power and set activation to Always to avoid live analysis.
+- **Automation (`apple-events`).** Reads metadata, playback state and supported track lists, and sends player controls. Apple Music shows playlist order, not the shuffled or edited Up Next queue. Kaset queue support depends on the build. Removing a track by video ID can remove every queued copy except the current entry.
+- **Shelf (`shelf-read`, `shelf-write`).** Tracks shelf visibility and optionally holds the shelf open while watching lyrics. Floating players and background monitoring can keep playback checks active when the shelf is closed.
 - **Shortcuts (`global-shortcuts`).** Registers an optional shortcut to toggle the pop-out lyrics window.
-- No personal data is stored outside Droppy's droplet preferences, and no telemetry or analytics are collected.
+- Better Lyrics does not collect telemetry or analytics. External services have their own privacy policies.
 
 ## Credits
 

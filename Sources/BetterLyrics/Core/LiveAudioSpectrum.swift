@@ -1,47 +1,58 @@
 import Accelerate
 import CoreAudio
 import Foundation
+import os
 
 /// Real-time 6-band system audio spectrum tap using macOS 14.2+'s public CoreAudio Process Tap API
 /// (`CATapDescription` + `AudioHardwareCreateProcessTap`) and `Accelerate` vDSP 2048-point real FFT.
 ///
 /// - Zero private APIs, zero audio muting (`.unmuted`), private invisible aggregate device.
 /// - Reference-counted: automatically creates the tap only while a live waveform is actively playing
-///   and visible, and immediately tears down the tap & aggregate device (0% idle CPU) when paused,
-///   hidden, stashed, or deactivated.
+///   and visible, and tears down the tap & aggregate device (0% idle CPU) when paused, hidden,
+///   stashed, or deactivated.
+/// - CoreAudio lifecycle calls (`AudioDeviceStart` / `AudioDeviceStop` / teardown)
+///   run strictly on `lifecycleQueue`, while the IOProc runs directly on CoreAudio's IO thread
+///   (`inDispatchQueue: nil`) — eliminating the `HALB_Mutex` ⇄ `dispatch_sync` AB-BA deadlock.
 /// - Zero heap allocations inside the CoreAudio IOProc callback.
 final class LiveAudioSpectrumTap: @unchecked Sendable {
     static let shared = LiveAudioSpectrumTap()
     static let bandCount = 6
 
-    private let stateLock = NSLock()
-    private let audioQueue = DispatchQueue(label: "better-lyrics.live-audio-spectrum", qos: .userInteractive)
+    private struct SharedState {
+        var activeTokens: Set<UUID> = []
+        var levels = SIMD8<Float>.zero
+        var lastAudioTimestamp: CFTimeInterval = 0
+        var tapUnavailable = false
+        var isAcceptingAudio = false
+        var wakeArmed = false
+    }
 
-    private var activeTokens: Set<UUID> = []
-    private var isTapRunning = false
-    private var tapUnavailable = false
-
-    // Shared 6-band normalized spectrum levels (0 = silence/dots, 1 = full peak)
-    private var levels = SIMD8<Float>.zero
-    private var lastAudioTimestamp: CFTimeInterval = 0
+    private let sharedState = OSAllocatedUnfairLock(initialState: SharedState())
+    private let lifecycleQueue = DispatchQueue(label: "better-lyrics.live-audio-spectrum.lifecycle", qos: .userInitiated)
 
     // Only signal the main queue when a resting waveform needs waking. The
     // audio callback never touches views, allocates closures or waits on main.
     private let audioWake = DispatchSource.makeUserDataAddSource(queue: .main)
-    private var wakeArmed = false
     @MainActor private var waiters: [UUID: @MainActor () -> Void] = [:]
 
-    // CoreAudio handles (mutated only under `audioQueue`)
+    // CoreAudio handles & lifecycle state (mutated only on `lifecycleQueue`)
+    private var isTapRunning = false
+    private var pendingStopWorkItem: DispatchWorkItem?
+    private var retry: DispatchWorkItem?
+    private var retryCount = 0
+    private var stopping = false
     private var tapID: AudioObjectID = kAudioObjectUnknown
     private var aggregateDeviceID: AudioObjectID = kAudioObjectUnknown
     private var ioProcID: AudioDeviceIOProcID?
+
+    // DSP / FFT state (configured on `lifecycleQueue` ONLY while tap is stopped; touched ONLY by IOProc while running)
     private var sampleRate: Double = 48_000 {
         didSet { updateBandBins() }
     }
     private var bandBins: [Range<Int>] = []
     private var isNonInterleaved: Bool = false
 
-    // Preallocated FFT workspace (touched only on `audioQueue`)
+    // Preallocated FFT workspace
     private let fftSize = 2048
     private let log2n: vDSP_Length = 11
     private let halfN = 1024
@@ -95,66 +106,93 @@ final class LiveAudioSpectrumTap: @unchecked Sendable {
 
     /// Registers a visible, actively playing visualizer consumer. Starts the CoreAudio tap on first consumer.
     func retain(token: UUID) {
-        let shouldStart: Bool
-        stateLock.lock()
-        let wasEmpty = activeTokens.isEmpty
-        activeTokens.insert(token)
-        shouldStart = wasEmpty
-        stateLock.unlock()
+        let becameActive = sharedState.withLock { state -> Bool in
+            let wasEmpty = state.activeTokens.isEmpty
+            state.activeTokens.insert(token)
+            return wasEmpty
+        }
 
-        if shouldStart {
-            audioQueue.async { [weak self] in
-                self?.startTapLocked()
+        if becameActive {
+            lifecycleQueue.async { [weak self] in
+                self?.retryCount = 0
+                self?.pendingStopWorkItem?.cancel()
+                self?.pendingStopWorkItem = nil
+                self?.reconcileTapState()
             }
         }
     }
 
-    /// Releases a visualizer consumer. Tears down the CoreAudio tap immediately when no consumers remain.
+    /// Releases a visualizer consumer. Tears down the CoreAudio tap shortly after the last consumer leaves,
+    /// avoiding aggregate-device churn across brief view swaps or tier transitions.
     func release(token: UUID) {
-        let shouldStop: Bool
-        stateLock.lock()
-        activeTokens.remove(token)
-        shouldStop = activeTokens.isEmpty
-        if shouldStop {
-            for i in 0..<Self.bandCount { levels[i] = 0 }
+        let becameEmpty = sharedState.withLock { state -> Bool in
+            state.activeTokens.remove(token)
+            let empty = state.activeTokens.isEmpty
+            if empty {
+                state.levels = .zero
+            }
+            return empty
         }
-        stateLock.unlock()
 
-        if shouldStop {
-            audioQueue.async { [weak self] in
-                self?.stopTapLocked()
+        if becameEmpty {
+            lifecycleQueue.async { [weak self] in
+                guard let self else { return }
+                self.pendingStopWorkItem?.cancel()
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    self.pendingStopWorkItem = nil
+                    self.reconcileTapState()
+                }
+                self.pendingStopWorkItem = work
+                self.lifecycleQueue.asyncAfter(deadline: .now() + 0.35, execute: work)
             }
         }
     }
 
     /// Unconditionally stops and cleans up the CoreAudio tap (called on `droplet.deactivate()`).
+    /// Never blocks the caller's thread (notably the main thread) waiting on CoreAudio teardown.
     func forceStopAll() {
-        stateLock.lock()
-        activeTokens.removeAll()
-        for i in 0..<Self.bandCount { levels[i] = 0 }
-        stateLock.unlock()
+        sharedState.withLock { state in
+            state.activeTokens.removeAll()
+            state.levels = .zero
+            state.isAcceptingAudio = false
+            state.wakeArmed = false
+        }
 
-        audioQueue.sync {
+        lifecycleQueue.async {
+            self.pendingStopWorkItem?.cancel()
+            self.pendingStopWorkItem = nil
+            self.retry?.cancel()
+            self.retry = nil
+            self.retryCount = 0
             self.stopTapLocked()
         }
     }
 
     /// Returns six measured bands. A stopped, denied, or stale tap is silence, not a simulated beat.
     func snapshot() -> SIMD8<Float> {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        guard !tapUnavailable, CFAbsoluteTimeGetCurrent() - lastAudioTimestamp < 0.15 else { return .zero }
-        return levels
+        let now = CFAbsoluteTimeGetCurrent()
+        return sharedState.withLock { state in
+            guard !state.tapUnavailable,
+                  !state.activeTokens.isEmpty,
+                  now - state.lastAudioTimestamp < 0.15 else { return .zero }
+            return state.levels
+        }
     }
 
     /// Atomically recheck silence and arm the next nonzero frame so an onset
     /// between the last snapshot and pausing the display link cannot be lost.
     @MainActor
     func waitIfSilent(token: UUID, resume: @escaping @MainActor () -> Void) -> Bool {
-        stateLock.lock()
-        let silent = levels == .zero || tapUnavailable || CFAbsoluteTimeGetCurrent() - lastAudioTimestamp >= 0.15
-        if silent { wakeArmed = true }
-        stateLock.unlock()
+        let now = CFAbsoluteTimeGetCurrent()
+        let silent = sharedState.withLock { state -> Bool in
+            let isSilent = state.levels == .zero
+                || state.tapUnavailable
+                || state.activeTokens.isEmpty
+                || now - state.lastAudioTimestamp >= 0.15
+            if isSilent { state.wakeArmed = true }
+            return isSilent
+        }
         if silent { waiters[token] = resume }
         return silent
     }
@@ -171,10 +209,33 @@ final class LiveAudioSpectrumTap: @unchecked Sendable {
         for resume in pending { resume() }
     }
 
-    // MARK: - CoreAudio Process Tap Lifecycle (always runs on `audioQueue`)
+    // MARK: - CoreAudio Process Tap Lifecycle (always runs on `lifecycleQueue`)
+
+    private func reconcileTapState() {
+        let needed = sharedState.withLock { !$0.activeTokens.isEmpty }
+        if needed {
+            startTapLocked()
+        } else {
+            stopTapLocked()
+        }
+    }
+
+    private func scheduleRetry() {
+        guard retry == nil, retryCount < 4 else { return }
+        let delay = [1.0, 4, 12, 30][retryCount]
+        retryCount += 1
+        let item = DispatchWorkItem { [weak self] in
+            self?.retry = nil
+            self?.reconcileTapState()
+        }
+        retry = item
+        lifecycleQueue.asyncAfter(deadline: .now() + delay, execute: item)
+    }
 
     private func startTapLocked() {
-        guard !isTapRunning else { return }
+        if stopping { stopTapLocked() }
+        guard !isTapRunning, !stopping else { return }
+        defer { if !isTapRunning { scheduleRetry() } }
 
         guard #available(macOS 14.2, *),
               let reason = Bundle.main.object(forInfoDictionaryKey: "NSAudioCaptureUsageDescription") as? String,
@@ -184,9 +245,7 @@ final class LiveAudioSpectrumTap: @unchecked Sendable {
         }
 
         // Verify a consumer still wants us before allocating CoreAudio objects.
-        stateLock.lock()
-        let stillNeeded = !activeTokens.isEmpty
-        stateLock.unlock()
+        let stillNeeded = sharedState.withLock { !$0.activeTokens.isEmpty }
         guard stillNeeded else { return }
 
         let tapDesc = CATapDescription(stereoGlobalTapButExcludeProcesses: [])
@@ -199,6 +258,16 @@ final class LiveAudioSpectrumTap: @unchecked Sendable {
         guard tapErr == noErr, createdTap != kAudioObjectUnknown else {
             setTapUnavailable(true)
             return
+        }
+
+        // Record ownership as each stage succeeds. Partial startup failures use the same
+        // ordered, retryable teardown as an ordinary stop.
+        tapID = createdTap
+        defer {
+            if !isTapRunning {
+                stopping = true
+                stopTapLocked()
+            }
         }
 
         // Query stream format (sample rate, channel count, interleaved vs non-interleaved).
@@ -216,7 +285,6 @@ final class LiveAudioSpectrumTap: @unchecked Sendable {
             sampleRate = fmt.mSampleRate
             isNonInterleaved = (fmt.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
         } else {
-            AudioHardwareDestroyProcessTap(createdTap)
             setTapUnavailable(true)
             return
         }
@@ -238,74 +306,98 @@ final class LiveAudioSpectrumTap: @unchecked Sendable {
         var createdAgg: AudioObjectID = kAudioObjectUnknown
         let aggErr = AudioHardwareCreateAggregateDevice(aggDesc as CFDictionary, &createdAgg)
         guard aggErr == noErr, createdAgg != kAudioObjectUnknown else {
-            AudioHardwareDestroyProcessTap(createdTap)
             setTapUnavailable(true)
             return
         }
-
-        var createdIOProc: AudioDeviceIOProcID?
-        let ioErr = AudioDeviceCreateIOProcIDWithBlock(&createdIOProc, createdAgg, audioQueue) { [weak self] _, inInputData, _, _, _ in
-            self?.processAudioBufferList(inInputData)
-        }
-        guard ioErr == noErr, let validIOProc = createdIOProc else {
-            AudioHardwareDestroyAggregateDevice(createdAgg)
-            AudioHardwareDestroyProcessTap(createdTap)
-            setTapUnavailable(true)
-            return
-        }
-
-        let startErr = AudioDeviceStart(createdAgg, validIOProc)
-        guard startErr == noErr else {
-            AudioDeviceDestroyIOProcID(createdAgg, validIOProc)
-            AudioHardwareDestroyAggregateDevice(createdAgg)
-            AudioHardwareDestroyProcessTap(createdTap)
-            setTapUnavailable(true)
-            return
-        }
-
-        tapID = createdTap
         aggregateDeviceID = createdAgg
-        ioProcID = validIOProc
-        isTapRunning = true
+
+        // Reset DSP workspace strictly before starting CoreAudio's IO thread so the IO callback
+        // has exclusive access to `ringBuffer` and FFT scratch arrays while active.
         ringWriteIndex = 0
         runningPeakDB = -24.0
         lastFFTTime = 0
         prevBandDB = SIMD8<Float>(repeating: -80)
         for i in 0..<fftSize { ringBuffer[i] = 0 }
-        setTapUnavailable(false)
+
+        // Pass `nil` for `inDispatchQueue` so CoreAudio invokes the zero-allocation block directly
+        // on its IO thread instead of `dispatch_sync`-ing onto a queue that may call `AudioDeviceStop`.
+        var createdIOProc: AudioDeviceIOProcID?
+        let ioErr = AudioDeviceCreateIOProcIDWithBlock(&createdIOProc, createdAgg, nil) { [weak self] _, inInputData, _, _, _ in
+            self?.processAudioBufferList(inInputData)
+        }
+        guard ioErr == noErr, let validIOProc = createdIOProc else {
+            setTapUnavailable(true)
+            return
+        }
+        ioProcID = validIOProc
+
+        sharedState.withLock { state in
+            state.tapUnavailable = false
+            state.isAcceptingAudio = true
+        }
+
+        let startErr = AudioDeviceStart(createdAgg, validIOProc)
+        guard startErr == noErr else {
+            sharedState.withLock { state in
+                state.isAcceptingAudio = false
+                state.tapUnavailable = true
+            }
+            return
+        }
+
+        isTapRunning = true
+        retry?.cancel()
+        retry = nil
+        retryCount = 0
     }
 
     private func stopTapLocked() {
-        guard isTapRunning else { return }
-        isTapRunning = false
+        guard isTapRunning || stopping else { return }
+        stopping = true
+
+        sharedState.withLock { state in
+            state.isAcceptingAudio = false
+            state.levels = .zero
+        }
 
         if aggregateDeviceID != kAudioObjectUnknown {
             if let ioProcID {
-                AudioDeviceStop(aggregateDeviceID, ioProcID)
-                AudioDeviceDestroyIOProcID(aggregateDeviceID, ioProcID)
+                if isTapRunning {
+                    guard released(AudioDeviceStop(aggregateDeviceID, ioProcID)) else { return }
+                    isTapRunning = false
+                }
+                guard released(AudioDeviceDestroyIOProcID(aggregateDeviceID, ioProcID)) else { return }
                 self.ioProcID = nil
             }
-            AudioHardwareDestroyAggregateDevice(aggregateDeviceID)
+            guard released(AudioHardwareDestroyAggregateDevice(aggregateDeviceID)) else { return }
             aggregateDeviceID = kAudioObjectUnknown
         }
         if tapID != kAudioObjectUnknown {
             if #available(macOS 14.2, *) {
-                AudioHardwareDestroyProcessTap(tapID)
+                guard released(AudioHardwareDestroyProcessTap(tapID)) else { return }
             }
             tapID = kAudioObjectUnknown
         }
+        stopping = false
+    }
+
+    private func released(_ status: OSStatus) -> Bool {
+        if status == noErr || status == kAudioHardwareBadObjectError || status == kAudioHardwareBadDeviceError { return true }
+        // Keep handles until teardown succeeds. Never reuse the DSP workspace while IO might still run.
+        scheduleRetry()
+        return false
     }
 
     private func setTapUnavailable(_ unavailable: Bool) {
-        stateLock.lock()
-        tapUnavailable = unavailable
-        stateLock.unlock()
+        sharedState.withLock { state in
+            state.tapUnavailable = unavailable
+        }
     }
 
-    // MARK: - Real-Time Audio Buffer Ingestion & 6-Band vDSP FFT (runs on `audioQueue`)
+    // MARK: - Real-Time Audio Buffer Ingestion & 6-Band vDSP FFT (runs on CoreAudio IO thread)
 
     private func processAudioBufferList(_ inputData: UnsafePointer<AudioBufferList>) {
-        guard isTapRunning else { return }
+        guard sharedState.withLockIfAvailable({ $0.isAcceptingAudio }) == true else { return }
 
         let list = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inputData))
         guard !list.isEmpty else { return }
@@ -396,10 +488,10 @@ final class LiveAudioSpectrumTap: @unchecked Sendable {
         if timePeak < 0.00035 {
             prevBandDB = SIMD8<Float>(repeating: -80)
             runningPeakDB = max(-58, runningPeakDB - 16 * elapsed)
-            stateLock.lock()
-            levels = .zero
-            lastAudioTimestamp = now
-            stateLock.unlock()
+            _ = sharedState.withLockIfAvailable { state in
+                state.levels = .zero
+                state.lastAudioTimestamp = now
+            }
             return
         }
 
@@ -472,12 +564,15 @@ final class LiveAudioSpectrumTap: @unchecked Sendable {
             nextLevels[b] = min(1, 2 * powf(level, 1.25) * Self.archEnvelope[b])
         }
 
-        stateLock.lock()
-        levels = nextLevels
-        lastAudioTimestamp = now
-        let wake = wakeArmed && nextLevels != .zero
-        if wake { wakeArmed = false }
-        stateLock.unlock()
-        if wake { audioWake.add(data: 1) }
+        let publishedLevels = nextLevels
+        let wake = sharedState.withLockIfAvailable { state -> Bool in
+            guard state.isAcceptingAudio else { return false }
+            state.levels = publishedLevels
+            state.lastAudioTimestamp = now
+            let shouldWake = state.wakeArmed && publishedLevels != .zero
+            if shouldWake { state.wakeArmed = false }
+            return shouldWake
+        }
+        if wake == true { audioWake.add(data: 1) }
     }
 }
