@@ -230,20 +230,33 @@ public enum LyricFontWeightOption: Int, CaseIterable, Codable, Hashable, Sendabl
 
 /// Configurable appearance & synchronized breathing pulse for the 3 instrumental progress dots.
 public struct InstrumentalDotsConfig: Equatable, Sendable {
-    public var dot1Size: CGFloat = 8.0
-    public var dot2Size: CGFloat = 8.0
-    public var dot3Size: CGFloat = 8.0
-    public var spacing: CGFloat = 6.0
-    public var verticalPadding: CGFloat = 0.0
+    public var dot1Size: CGFloat = 13.0
+    public var dot2Size: CGFloat = 13.0
+    public var dot3Size: CGFloat = 13.0
+    public var spacing: CGFloat = 7.0
+    public var verticalPadding: CGFloat = 6.0
     public var leadingPadding: CGFloat = 0.0
     /// Synchronized breathing cycles per second (`0.2 ... 3.0 Hz`).
-    public var pulseSpeed: Double = 0.8
+    public var pulseSpeed: Double = 0.3
     /// Unified grow/shrink amplitude for all 3 dots together (`0.0 ... 0.50`; `0` disables scaling).
-    public var pulseIntensity: Double = 0.14
+    public var pulseIntensity: Double = 0.10
 
     public var maxDotSize: CGFloat {
         max(dot1Size, max(dot2Size, dot3Size))
     }
+
+    public init() {}
+}
+
+/// Configurable lyric translation behavior and typography (rendered as calm whole-line text
+/// directly beneath each lead line, independent of the Reveal backing vocals setting).
+public struct LyricsTranslationConfig: Equatable, Sendable {
+    public var enabled: Bool = true
+    public var targetLanguage: LyricsTranslationLanguage = .system
+    /// Relative scale compared to the main lyric font size (`0.50 ... 1.00`, default `0.65`).
+    public var fontScale: CGFloat = 0.65
+    /// Independent font weight for translations (default `.medium`, while main lyrics default `.bold`).
+    public var fontWeight: LyricFontWeightOption = .medium
 
     public init() {}
 }
@@ -254,13 +267,13 @@ public struct LyricWordWaveConfig: Equatable, Sendable {
     public var enabled: Bool = true
     static let maxGlow = 3.0
     /// Gaussian glow gain, from zero to three times the original maximum.
-    public var glowIntensity: Double = 0.45
-    /// Max vertical wave lift in points for long held words (`0.0 ... 8.0 pt`, default `3.5 pt`).
-    public var waveHeight: CGFloat = 3.5
-    /// Max subtle scale swell for long held words (`0.0 ... 0.12`, default `0.04` = `4%`).
-    public var waveScale: CGFloat = 0.04
-    /// Minimum word duration in seconds before glow & wave engage (`0.5 ... 2.0 s`, default `0.8 s`).
-    public var minDuration: Double = 0.80
+    public var glowIntensity: Double = 0.55
+    /// Max vertical wave lift in points for long held words (`0.0 ... 8.0 pt`, default `3.0 pt`).
+    public var waveHeight: CGFloat = 3.0
+    /// Max subtle scale swell for long held words (`0.0 ... 0.12`, default `0.12` = `12%`).
+    public var waveScale: CGFloat = 0.12
+    /// Minimum word duration in seconds before glow & wave engage (`0.5 ... 2.0 s`, default `1.0 s`).
+    public var minDuration: Double = 1.0
 
     public init() {}
 }
@@ -308,8 +321,13 @@ public final class LyricsPlaybackModel {
     public var lyrics: LyricsState = .idle {
         didSet { lyricsRevision &+= 1 }
     }
-    public var lyricFontWeight: LyricFontWeightOption = .semibold
-    public var bgLyricFontScale: CGFloat = 0.70
+    public var translations: [Int: String] = [:] {
+        didSet { translationRevision &+= 1 }
+    }
+    public var lyricFontWeight: LyricFontWeightOption = .bold
+    public var bgLyricFontScale: CGFloat = 0.65
+    public var translationConfig = LyricsTranslationConfig()
+    var revealsBackingVocals = false
     public var instrumentalDotsConfig = InstrumentalDotsConfig()
     public var wordWaveConfig = LyricWordWaveConfig()
     var lowPowerOptions: Set<LowPowerOption> = []
@@ -324,6 +342,9 @@ public final class LyricsPlaybackModel {
 
     /// Monotonic counter incremented whenever `lyrics` changes (avoids string-key hashing on hot paths).
     @ObservationIgnored public private(set) var lyricsRevision = 0
+
+    /// Monotonic counter incremented whenever `translations` changes so layout updates without wiping lyrics.
+    @ObservationIgnored public private(set) var translationRevision = 0
 
     /// Monotonic counter incremented whenever `artworkImage` changes for progressive cross-fade transitions.
     public private(set) var artworkRevision = 0

@@ -36,12 +36,21 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
     private static let holdShelfPrefKey = "holdShelfWhilePlaying"
     private static let lyricFontWeightPrefKey = "lyricFontWeight"
     private static let bgLyricFontScalePrefKey = "bgLyricFontScale"
+    private static let backingVocalRevealPrefKey = "backingVocalReveal"
+
+    private static let translationsEnabledPrefKey = "translations.enabled"
+    private static let translationsLanguagePrefKey = "translations.language"
+    private static let translationsFontScalePrefKey = "translations.fontScale"
+    private static let translationsFontWeightPrefKey = "translations.fontWeight"
     private static let popOutLyricFontSizePrefKey = "popOutLyricFontSize"
     private static let miniPlayerLyricFontSizePrefKey = "miniPlayerLyricFontSize"
     private static let popOutFloatPrefKey = "popOutAlwaysOnTop"
     static let popOutWasOpenPrefKey = "popout.wasOpen"
     static let popOutFramePrefKey = "popout.frame"
     private static let droppyThinTimelinePrefKey = "mediaWidgetThinTimeline" as CFString
+    private static let droppySurfaceAppearancePrefKey = "dropletsSurfaceAppearance" as CFString
+    private static let droppyTransparentBgPrefKey = "useTransparentBackground" as CFString
+    private static let droppyFrostLevelPrefKey = "liquidGlassFrostLevel" as CFString
 
     private static let dotsDot1SizePrefKey = "instrumentalDots.dot1Size"
     private static let dotsDot2SizePrefKey = "instrumentalDots.dot2Size"
@@ -93,6 +102,10 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
     @Published public private(set) var isShelfCollapsed = false
     /// Mirrors Droppy's own "Thinner progress bar" setting (`mediaWidgetThinTimeline`).
     @Published public private(set) var useThinProgressBar = false
+    /// Frost veil strength (`0...1`) applied to small glass surfaces (Mini & Stash bar) to match Compact's frost.
+    @Published public private(set) var droppySmallSurfaceFrostAmount = 0.0
+    /// `true` when Droppy's droplet surface appearance is opaque black so light-mode controls keep white ink.
+    @Published public private(set) var droppyPanelUsesDarkSurface = false
     /// Active tab in Better Lyrics' Settings pane (supports deep-linking directly from Mini Player).
     @Published var selectedSettingsTab: BetterLyricsSettingsTab? = .general
     @Published private(set) var isLowPowerModeActive = false
@@ -103,6 +116,8 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
         self.host = host
         controller.song.lyricFontWeight = lyricFontWeight
         controller.song.bgLyricFontScale = bgLyricFontScale
+        controller.song.revealsBackingVocals = revealsBackingVocals
+        controller.song.translationConfig = translationConfig
         controller.song.instrumentalDotsConfig = instrumentalDotsConfig
         controller.song.wordWaveConfig = wordWaveConfig
         syncDroppyHostPreferences()
@@ -165,6 +180,19 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
             }
             if key == Self.bgLyricFontScalePrefKey {
                 self.controller.song.bgLyricFontScale = self.bgLyricFontScale
+                self.objectWillChange.send()
+                return
+            }
+            if key == Self.backingVocalRevealPrefKey {
+                self.controller.song.revealsBackingVocals = self.revealsBackingVocals
+                self.objectWillChange.send()
+                return
+            }
+            if key.hasPrefix("translations.") {
+                self.controller.song.translationConfig = self.translationConfig
+                if key == Self.translationsEnabledPrefKey || key == Self.translationsLanguagePrefKey {
+                    self.controller.translationSettingsDidChange()
+                }
                 self.objectWillChange.send()
                 return
             }
@@ -278,8 +306,8 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
     }
 
     var lowPowerActivation: LowPowerActivation {
-        let raw = host?.preferences.value(forKey: Self.lowPowerActivationKey, default: LowPowerActivation.followMacOS.rawValue)
-        return raw.flatMap(LowPowerActivation.init(rawValue:)) ?? .followMacOS
+        let raw = host?.preferences.value(forKey: Self.lowPowerActivationKey, default: LowPowerActivation.followDroppy.rawValue)
+        return raw.flatMap(LowPowerActivation.init(rawValue:)) ?? .followDroppy
     }
 
     func setLowPowerActivation(_ activation: LowPowerActivation) {
@@ -418,23 +446,47 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
     // MARK: - Preferences
 
     private func syncDroppyHostPreferences() {
-        let thin = Self.readDroppyThinTimelinePreference()
+        let thin = Self.readDroppyBoolPreference(Self.droppyThinTimelinePrefKey, default: false)
         if useThinProgressBar != thin {
             useThinProgressBar = thin
         }
+
+        let transparent = Self.readDroppyBoolPreference(Self.droppyTransparentBgPrefKey, default: true)
+        let appearance = (CFPreferencesCopyAppValue(Self.droppySurfaceAppearancePrefKey, kCFPreferencesCurrentApplication) as? String)
+            ?? "liquidGlass"
+        let frostLevel = min(1.0, max(0.0, Self.readDroppyDoublePreference(Self.droppyFrostLevelPrefKey, default: 0.0)))
+
+        let usesDarkSurface = !transparent || appearance == "black"
+        // Apply the small-surface `.popover` frost veil ONLY in Liquid Glass mode — never over
+        // Dynamic Glass or Black, where an overlay frost layer replaces Droppy's Dynamic Glass look.
+        let nextFrost: Double = (transparent && appearance == "liquidGlass" && frostLevel > 0.01) ? frostLevel : 0.0
+
+        if droppyPanelUsesDarkSurface != usesDarkSurface {
+            droppyPanelUsesDarkSurface = usesDarkSurface
+        }
+        if abs(droppySmallSurfaceFrostAmount - nextFrost) > 0.005 {
+            droppySmallSurfaceFrostAmount = nextFrost
+        }
     }
 
-    private static func readDroppyThinTimelinePreference() -> Bool {
-        guard let raw = CFPreferencesCopyAppValue(droppyThinTimelinePrefKey, kCFPreferencesCurrentApplication) else {
-            return false
+    private static func readDroppyBoolPreference(_ key: CFString, default fallback: Bool) -> Bool {
+        guard let raw = CFPreferencesCopyAppValue(key, kCFPreferencesCurrentApplication) else {
+            return fallback
         }
-        return (raw as? NSNumber)?.boolValue ?? false
+        return (raw as? NSNumber)?.boolValue ?? fallback
+    }
+
+    private static func readDroppyDoublePreference(_ key: CFString, default fallback: Double) -> Double {
+        guard let raw = CFPreferencesCopyAppValue(key, kCFPreferencesCurrentApplication) else {
+            return fallback
+        }
+        return (raw as? NSNumber)?.doubleValue ?? fallback
     }
 
     var lyricFontWeight: LyricFontWeightOption {
-        let raw = host?.preferences.value(forKey: Self.lyricFontWeightPrefKey, default: LyricFontWeightOption.semibold.rawValue)
-            ?? LyricFontWeightOption.semibold.rawValue
-        return LyricFontWeightOption(rawValue: raw) ?? .semibold
+        let raw = host?.preferences.value(forKey: Self.lyricFontWeightPrefKey, default: LyricFontWeightOption.bold.rawValue)
+            ?? LyricFontWeightOption.bold.rawValue
+        return LyricFontWeightOption(rawValue: raw) ?? .bold
     }
 
     var lyricFontWeightBinding: Binding<LyricFontWeightOption> {
@@ -442,6 +494,60 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
             get: { self.lyricFontWeight },
             set: { self.host?.preferences.setValue($0.rawValue, forKey: Self.lyricFontWeightPrefKey) }
         )
+    }
+
+    var translationConfig: LyricsTranslationConfig {
+        var cfg = LyricsTranslationConfig()
+        cfg.enabled = host?.preferences.value(forKey: Self.translationsEnabledPrefKey, default: true) ?? true
+        let langRaw = host?.preferences.value(forKey: Self.translationsLanguagePrefKey, default: LyricsTranslationLanguage.system.rawValue)
+            ?? LyricsTranslationLanguage.system.rawValue
+        cfg.targetLanguage = LyricsTranslationLanguage(rawValue: langRaw) ?? .system
+        let rawScale = host?.preferences.value(forKey: Self.translationsFontScalePrefKey, default: 0.65) ?? 0.65
+        cfg.fontScale = CGFloat(min(1.00, max(0.50, rawScale)))
+        let weightRaw = host?.preferences.value(forKey: Self.translationsFontWeightPrefKey, default: LyricFontWeightOption.medium.rawValue)
+            ?? LyricFontWeightOption.medium.rawValue
+        cfg.fontWeight = LyricFontWeightOption(rawValue: weightRaw) ?? .medium
+        return cfg
+    }
+
+    var translationsEnabledBinding: Binding<Bool> {
+        Binding(
+            get: { self.translationConfig.enabled },
+            set: { self.host?.preferences.setValue($0, forKey: Self.translationsEnabledPrefKey) }
+        )
+    }
+
+    var translationLanguageBinding: Binding<LyricsTranslationLanguage> {
+        Binding(
+            get: { self.translationConfig.targetLanguage },
+            set: { self.host?.preferences.setValue($0.rawValue, forKey: Self.translationsLanguagePrefKey) }
+        )
+    }
+
+    var translationFontScalePercentBinding: Binding<Double> {
+        Binding(
+            get: { Double(self.translationConfig.fontScale * 100.0).rounded() },
+            set: { newPct in
+                let clamped = min(100.0, max(50.0, newPct.rounded())) / 100.0
+                self.host?.preferences.setValue(clamped, forKey: Self.translationsFontScalePrefKey)
+            }
+        )
+    }
+
+    var translationFontWeightBinding: Binding<LyricFontWeightOption> {
+        Binding(
+            get: { self.translationConfig.fontWeight },
+            set: { self.host?.preferences.setValue($0.rawValue, forKey: Self.translationsFontWeightPrefKey) }
+        )
+    }
+
+    func restoreTranslations() {
+        clearPreferences([
+            Self.translationsEnabledPrefKey,
+            Self.translationsLanguagePrefKey,
+            Self.translationsFontScalePrefKey,
+            Self.translationsFontWeightPrefKey
+        ])
     }
 
     /// Clear only the selected group so that defaults continue to follow the renderer.
@@ -467,9 +573,20 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
         }
     }
 
-    /// Relative scale for smaller background vocal lyrics (`0.50 ... 1.00`, default `0.70`).
+    var revealsBackingVocals: Bool {
+        host?.preferences.value(forKey: Self.backingVocalRevealPrefKey, default: false) ?? false
+    }
+
+    var backingVocalRevealBinding: Binding<Bool> {
+        Binding(
+            get: { self.revealsBackingVocals },
+            set: { self.host?.preferences.setValue($0, forKey: Self.backingVocalRevealPrefKey) }
+        )
+    }
+
+    /// Relative scale for smaller background vocal lyrics (`0.50 ... 1.00`, default `0.65`).
     var bgLyricFontScale: CGFloat {
-        let raw = host?.preferences.value(forKey: Self.bgLyricFontScalePrefKey, default: 0.70) ?? 0.70
+        let raw = host?.preferences.value(forKey: Self.bgLyricFontScalePrefKey, default: 0.65) ?? 0.65
         return CGFloat(min(1.00, max(0.50, raw)))
     }
 
@@ -500,7 +617,7 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
     }
 
     var miniPlayerLyricFontSize: CGFloat {
-        let raw = host?.preferences.value(forKey: Self.miniPlayerLyricFontSizePrefKey, default: 22.0) ?? 22.0
+        let raw = host?.preferences.value(forKey: Self.miniPlayerLyricFontSizePrefKey, default: 29.0) ?? 29.0
         return CGFloat(min(32.0, max(12.0, raw.rounded())))
     }
 
@@ -516,14 +633,14 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
 
     var instrumentalDotsConfig: InstrumentalDotsConfig {
         var cfg = InstrumentalDotsConfig()
-        cfg.dot1Size = CGFloat(min(16.0, max(4.0, host?.preferences.value(forKey: Self.dotsDot1SizePrefKey, default: 8.0) ?? 8.0)))
-        cfg.dot2Size = CGFloat(min(16.0, max(4.0, host?.preferences.value(forKey: Self.dotsDot2SizePrefKey, default: 8.0) ?? 8.0)))
-        cfg.dot3Size = CGFloat(min(16.0, max(4.0, host?.preferences.value(forKey: Self.dotsDot3SizePrefKey, default: 8.0) ?? 8.0)))
-        cfg.spacing = CGFloat(min(18.0, max(2.0, host?.preferences.value(forKey: Self.dotsSpacingPrefKey, default: 6.0) ?? 6.0)))
-        cfg.verticalPadding = CGFloat(min(28.0, max(0.0, host?.preferences.value(forKey: Self.dotsVerticalPaddingPrefKey, default: 0.0) ?? 0.0)))
+        cfg.dot1Size = CGFloat(min(16.0, max(4.0, host?.preferences.value(forKey: Self.dotsDot1SizePrefKey, default: 13.0) ?? 13.0)))
+        cfg.dot2Size = CGFloat(min(16.0, max(4.0, host?.preferences.value(forKey: Self.dotsDot2SizePrefKey, default: 13.0) ?? 13.0)))
+        cfg.dot3Size = CGFloat(min(16.0, max(4.0, host?.preferences.value(forKey: Self.dotsDot3SizePrefKey, default: 13.0) ?? 13.0)))
+        cfg.spacing = CGFloat(min(18.0, max(2.0, host?.preferences.value(forKey: Self.dotsSpacingPrefKey, default: 7.0) ?? 7.0)))
+        cfg.verticalPadding = CGFloat(min(28.0, max(0.0, host?.preferences.value(forKey: Self.dotsVerticalPaddingPrefKey, default: 6.0) ?? 6.0)))
         cfg.leadingPadding = CGFloat(min(24.0, max(0.0, host?.preferences.value(forKey: Self.dotsLeadingPaddingPrefKey, default: 0.0) ?? 0.0)))
-        cfg.pulseSpeed = min(3.0, max(0.2, host?.preferences.value(forKey: Self.dotsPulseSpeedPrefKey, default: 0.8) ?? 0.8))
-        cfg.pulseIntensity = min(0.50, max(0.0, host?.preferences.value(forKey: Self.dotsPulseIntensityPrefKey, default: 0.14) ?? 0.14))
+        cfg.pulseSpeed = min(3.0, max(0.2, host?.preferences.value(forKey: Self.dotsPulseSpeedPrefKey, default: 0.3) ?? 0.3))
+        cfg.pulseIntensity = min(0.50, max(0.0, host?.preferences.value(forKey: Self.dotsPulseIntensityPrefKey, default: 0.10) ?? 0.10))
         return cfg
     }
 
@@ -586,10 +703,10 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
     var wordWaveConfig: LyricWordWaveConfig {
         var cfg = LyricWordWaveConfig()
         cfg.enabled = host?.preferences.value(forKey: Self.wordWaveEnabledPrefKey, default: true) ?? true
-        cfg.glowIntensity = min(LyricWordWaveConfig.maxGlow, max(0.0, host?.preferences.value(forKey: Self.wordWaveGlowIntensityPrefKey, default: 0.45) ?? 0.45))
-        cfg.waveHeight = CGFloat(min(8.0, max(0.0, host?.preferences.value(forKey: Self.wordWaveHeightPrefKey, default: 3.5) ?? 3.5)))
-        cfg.waveScale = CGFloat(min(0.12, max(0.0, host?.preferences.value(forKey: Self.wordWaveScalePrefKey, default: 0.04) ?? 0.04)))
-        cfg.minDuration = min(2.0, max(0.5, host?.preferences.value(forKey: Self.wordWaveMinDurationPrefKey, default: 0.80) ?? 0.80))
+        cfg.glowIntensity = min(LyricWordWaveConfig.maxGlow, max(0.0, host?.preferences.value(forKey: Self.wordWaveGlowIntensityPrefKey, default: 0.55) ?? 0.55))
+        cfg.waveHeight = CGFloat(min(8.0, max(0.0, host?.preferences.value(forKey: Self.wordWaveHeightPrefKey, default: 3.0) ?? 3.0)))
+        cfg.waveScale = CGFloat(min(0.12, max(0.0, host?.preferences.value(forKey: Self.wordWaveScalePrefKey, default: 0.12) ?? 0.12)))
+        cfg.minDuration = min(2.0, max(0.5, host?.preferences.value(forKey: Self.wordWaveMinDurationPrefKey, default: 1.0) ?? 1.0))
         return cfg
     }
 
@@ -675,7 +792,7 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
     }
 
     var miniPlayerScale: CGFloat {
-        let raw = host?.preferences.value(forKey: Self.miniPlayerScalePrefKey, default: 1.05) ?? 1.05
+        let raw = host?.preferences.value(forKey: Self.miniPlayerScalePrefKey, default: 1.10) ?? 1.10
         return CGFloat(min(1.35, max(0.75, raw)))
     }
 
@@ -689,9 +806,9 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
         )
     }
 
-    /// Saturation multiplier for the Mini Player's waveform-color Expanded background (`0.0 ... 1.80`, default `1.0`).
+    /// Saturation multiplier for the Mini Player's waveform-color Expanded background (`0.0 ... 1.80`, default `0.75`).
     var miniPlayerBgSaturation: Double {
-        let raw = host?.preferences.value(forKey: Self.miniPlayerBgSaturationPrefKey, default: 1.0) ?? 1.0
+        let raw = host?.preferences.value(forKey: Self.miniPlayerBgSaturationPrefKey, default: 0.75) ?? 0.75
         return min(1.80, max(0.0, raw))
     }
 
@@ -705,9 +822,9 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
         )
     }
 
-    /// Darkness factor for the Mini Player's waveform-color Expanded background (`0.0 ... 0.90`, default `0.35`).
+    /// Darkness factor for the Mini Player's waveform-color Expanded background (`0.0 ... 0.90`, default `0.0`).
     var miniPlayerBgDarkness: Double {
-        let raw = host?.preferences.value(forKey: Self.miniPlayerBgDarknessPrefKey, default: 0.35) ?? 0.35
+        let raw = host?.preferences.value(forKey: Self.miniPlayerBgDarknessPrefKey, default: 0.0) ?? 0.0
         return min(0.90, max(0.0, raw))
     }
 
@@ -721,9 +838,9 @@ public final class BetterLyricsDroplet: NSObject, ObservableObject, Droplet {
         )
     }
 
-    /// Opacity intensity for the Expanded Mini Player's top-lit rim highlight (`0.0 ... 1.0`, default `0.45`).
+    /// Opacity intensity for the Expanded Mini Player's top-lit rim highlight (`0.0 ... 1.0`, default `0.40`).
     var miniPlayerRimIntensity: Double {
-        let raw = host?.preferences.value(forKey: Self.miniPlayerRimIntensityPrefKey, default: 0.45) ?? 0.45
+        let raw = host?.preferences.value(forKey: Self.miniPlayerRimIntensityPrefKey, default: 0.40) ?? 0.40
         return min(1.0, max(0.0, raw))
     }
 
@@ -844,6 +961,8 @@ extension BetterLyricsDroplet: SettingsPaneProviding {
             SettingsSearchEntry(title: "Keep shelf open while playing", keywords: ["lyrics", "shelf", "hold", "pin"]),
             SettingsSearchEntry(title: "Lyric font weight", keywords: ["lyrics", "bold", "boldness", "text", "type"]),
             SettingsSearchEntry(title: "Backing vocal size", keywords: ["lyrics", "background", "font", "scale"]),
+            SettingsSearchEntry(title: "Reveal backing vocals", keywords: ["lyrics", "ad-libs", "background", "animation"]),
+            SettingsSearchEntry(title: "Translate lyrics", keywords: ["lyrics", "translations", "language", "english", "afrikaans", "japanese", "spanish"]),
             SettingsSearchEntry(title: "Held words", keywords: ["lyrics", "wave", "glow", "intensity", "duration", "belted", "effects"]),
             SettingsSearchEntry(title: "Instrumental dots", keywords: ["lyrics", "breaks", "padding", "spacing", "pulse", "speed", "size"]),
             SettingsSearchEntry(title: "Pop-out lyrics", keywords: ["pop out", "window", "size", "font", "float", "always on top", "shortcut"]),

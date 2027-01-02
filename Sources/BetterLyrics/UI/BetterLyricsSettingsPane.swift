@@ -91,6 +91,45 @@ struct BetterLyricsSettingsPane: View {
                 )
             }
             slider("Backing vocal size", droplet.bgLyricFontScalePercentBinding, 50...100, step: 5)
+            DropletToggleRow(
+                title: "Reveal backing vocals",
+                subtitle: "In synced lyrics, backing vocals slide into place when sung.",
+                isOn: droplet.backingVocalRevealBinding
+            )
+        }
+
+        let translations = droplet.translationConfig
+        DropletSettingsSection {
+            EffectHeader("Translations", changed: translations != LyricsTranslationConfig(), restore: droplet.restoreTranslations)
+        } content: {
+            DropletSettingsCard {
+                DropletToggleRow(
+                    title: "Translate lyrics",
+                    subtitle: "Shows translated lines directly below each lyric, with backing vocals in brackets.",
+                    isOn: droplet.translationsEnabledBinding
+                )
+                if translations.enabled {
+                    DropletControlRow(title: "Language", infoTip: "Target language for automatic lyric translations.") {
+                        DropletLiquidMenuPicker(
+                            "Language",
+                            selection: droplet.translationLanguageBinding,
+                            options: LyricsTranslationLanguage.allCases.map {
+                                SettingsPickerOption(id: $0, title: $0.displayName, icon: $0 == .system ? "globe" : "character.bubble")
+                            }
+                        )
+                    }
+                    slider("Translation size", droplet.translationFontScalePercentBinding, 50...100, step: 5)
+                    settingsUnifiedPickerRow(
+                        title: "Translation font weight", subtitle: "", options: LyricFontWeightOption.allCases,
+                        groupPosition: .middle, isSelected: { $0 == translations.fontWeight },
+                        action: { droplet.translationFontWeightBinding.wrappedValue = $0 }
+                    ) { weight, selected, enabled in
+                        settingsUnifiedSegmentLabel(
+                            icon: "textformat", title: weight.displayName, isSelected: selected, isEnabled: enabled
+                        )
+                    }
+                }
+            }
         }
 
         let wave = droplet.wordWaveConfig

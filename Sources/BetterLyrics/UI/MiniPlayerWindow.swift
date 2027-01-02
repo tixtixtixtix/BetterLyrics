@@ -100,8 +100,8 @@ final class MiniPlayerPresentationState {
     /// `true` while enabled but automatically collapsed/hidden because nothing is currently playing.
     var isCollapsedForIdle = false
 
-    /// Overall proportional scale controlled by the Settings Size slider (`0.75 ... 1.35`, default `1.05`).
-    var scale: CGFloat = 1.05
+    /// Overall proportional scale controlled by the Settings Size slider (`0.75 ... 1.35`, default `1.10`).
+    var scale: CGFloat = 1.10
 
     /// Continuous interactive morph value driven 1:1 by trackpad scroll/pinch gestures AND springs:
     /// `0.0` = Mini, `1.0` = Compact, `2.0` = Expanded. Values `< 0` or `> 2` drive rubber-band overshoot.
@@ -113,7 +113,7 @@ final class MiniPlayerPresentationState {
 
     /// Fixed-canvas size (excluding transparent shadow padding) used during transitions & gestures
     /// so `NSWindow.setFrame` NEVER runs mid-motion — zero WindowServer backing-store stutter.
-    var canvasSize: CGSize = MiniPlayerSizeTier.expanded.size(scale: 1.05)
+    var canvasSize: CGSize = MiniPlayerSizeTier.expanded.size(scale: 1.10)
     /// Anchors the morphing card to top, vertical center, or bottom of `canvasSize` matching its snapped edge.
     var verticalAnchor: MiniPlayerVerticalAnchor = .bottom
     /// Tracks snapped horizontal edge (left / center / right) so rubber-band overshoot anchors to the exact corner.
@@ -1929,7 +1929,7 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
 // MARK: - Continuous 1:1 Morphing Unified Scene (Apple HIG Concentricity + Exact Alignment)
 
 struct MiniPlayerRootView: View {
-    let droplet: BetterLyricsDroplet
+    @ObservedObject var droplet: BetterLyricsDroplet
     let presentation: MiniPlayerPresentationState
     let browseState: LyricsBrowseState
     let interactionFeedback: LyricsInteractionFeedback
@@ -1966,7 +1966,13 @@ struct MiniPlayerRootView: View {
                alignment: edge == nil ? presentation.verticalAnchor.swiftUIAlignment : alignment)
         .overlay(alignment: edge == .left ? .trailing : .leading) {
             if let edge {
-                MiniPlayerStashPill(song: droplet.controller.song, presentation: presentation, edge: edge)
+                MiniPlayerStashPill(
+                    song: droplet.controller.song,
+                    presentation: presentation,
+                    edge: edge,
+                    frostAmount: droplet.droppySmallSurfaceFrostAmount,
+                    usesDarkSurface: droplet.droppyPanelUsesDarkSurface
+                )
                     .opacity(min(1, presentation.stashProgress * 1.8))
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
@@ -2058,7 +2064,9 @@ private struct MiniPlayerMorphStage: View, Animatable {
             .scaleEffect(x: scaleX, y: scaleY, anchor: presentation.anchorUnitPoint)
     }
 
-    private var compactTimelineNeedsDarkInk: Bool { colorScheme == .light && song.isAccentVeryLight }
+    private var compactTimelineNeedsDarkInk: Bool {
+        !droplet.droppyPanelUsesDarkSurface && colorScheme == .light && song.isAccentVeryLight
+    }
     private var darkTimelineInk: Color { MiniPlayerStashPill.darkTimelineInk }
     private var compactTimelineInk: Color { compactTimelineNeedsDarkInk ? darkTimelineInk : song.artworkAccentColor }
 }
@@ -2066,7 +2074,7 @@ private struct MiniPlayerMorphStage: View, Animatable {
 /// Keep the catcher mounted through the entire press. Only the picture behind
 /// it switches between the small resting pill and the shared player/pill stage.
 private struct MiniPlayerDockedView: View {
-    let droplet: BetterLyricsDroplet
+    @ObservedObject var droplet: BetterLyricsDroplet
     let presentation: MiniPlayerPresentationState
     let edge: PopOutStashEdge
     let controller: MiniPlayerWindowController
@@ -2081,7 +2089,13 @@ private struct MiniPlayerDockedView: View {
                 MiniPlayerRootView(droplet: droplet, presentation: presentation, browseState: browseState,
                                    interactionFeedback: interactionFeedback, controller: nil)
             } else {
-                MiniPlayerStashPill(song: droplet.controller.song, presentation: presentation, edge: edge)
+                MiniPlayerStashPill(
+                    song: droplet.controller.song,
+                    presentation: presentation,
+                    edge: edge,
+                    frostAmount: droplet.droppySmallSurfaceFrostAmount,
+                    usesDarkSurface: droplet.droppyPanelUsesDarkSurface
+                )
             }
         }
         .overlay(alignment: side == .left ? .trailing : .leading) {
@@ -2097,15 +2111,75 @@ private struct MiniPlayerDockedView: View {
     }
 }
 
+/// Passive behind-window `.popover` frost material kept active in non-activating panels.
+/// Matches Droppy's `LiquidGlassFrostVeil` so small glass surfaces (Mini & Stash bar, where macOS
+/// Liquid Glass switches from large-panel frost to clear pill lensing) match Compact's frost level.
+private final class MiniPlayerFrostMaterialNSView: NSVisualEffectView {
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+private struct MiniPlayerFrostMaterialView: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = MiniPlayerFrostMaterialNSView(frame: .zero)
+        view.material = .popover
+        view.blendingMode = .behindWindow
+        view.state = .active
+        return view
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSVisualEffectView, context: Context) -> CGSize? {
+        CGSize(
+            width: proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? 0,
+            height: proposal.height.flatMap { $0.isFinite ? $0 : nil } ?? 0
+        )
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        if nsView.material != .popover { nsView.material = .popover }
+        if nsView.blendingMode != .behindWindow { nsView.blendingMode = .behindWindow }
+        if nsView.state != .active { nsView.state = .active }
+    }
+}
+
 /// WindowServer can pass clicks through glass pixels before AppKit hit testing
 /// runs. Keep a nearly transparent backing inside the caller's rounded clip,
 /// leaving the shadow padding and unused part of the pill slot click-through.
-private struct MiniPlayerPanelSurface: View {
+private struct MiniPlayerPanelSurface<S: InsettableShape>: View {
+    @Environment(\.colorScheme) private var colorScheme
     let cornerRadius: CGFloat
+    let shape: S
+    var clipsHostSurface = false
+    var frostAmount: Double = 0.0
 
     var body: some View {
-        DroppyPanelSurface(cornerRadius: cornerRadius)
-            .overlay { Color.black.opacity(0.01) }
+        let frost = min(1.0, max(0.0, frostAmount))
+        Group {
+            if clipsHostSurface {
+                DroppyPanelSurface(cornerRadius: cornerRadius).clipShape(shape)
+            } else {
+                DroppyPanelSurface(cornerRadius: cornerRadius)
+            }
+        }
+        .overlay {
+            if frost > 0.01 {
+                MiniPlayerFrostMaterialView()
+                    .clipShape(shape)
+                    .opacity(frost)
+                    .allowsHitTesting(false)
+            }
+        }
+        .overlay {
+            if frost > 0.01 {
+                shape
+                    .strokeBorder(
+                        Color.white.opacity((colorScheme == .dark ? 0.16 : 0.36) * frost),
+                        lineWidth: 0.75
+                    )
+                    .allowsHitTesting(false)
+            }
+        }
+        .overlay { shape.fill(Color.black.opacity(0.01)) }
     }
 }
 
@@ -2114,17 +2188,19 @@ private struct MiniPlayerStashPill: View {
     let song: LyricsPlaybackModel
     let presentation: MiniPlayerPresentationState
     let edge: PopOutStashEdge
+    var frostAmount: Double = 0.0
+    var usesDarkSurface: Bool = false
 
     static let darkTimelineInk = Color(red: 0.28, green: 0.28, blue: 0.31).opacity(0.87)
     private var compactTimelineInk: Color {
-        colorScheme == .light && song.isAccentVeryLight ? Self.darkTimelineInk : song.artworkAccentColor
+        !usesDarkSurface && colorScheme == .light && song.isAccentVeryLight ? Self.darkTimelineInk : song.artworkAccentColor
     }
 
     var body: some View {
         let layout = MiniPlayerStashLayout(scale: presentation.stashTabScale)
         let showsArrow = presentation.isHoveringStashTab
         let visibleWidth = showsArrow ? layout.width : layout.compactWidth
-        let foreground: Color = colorScheme == .dark ? .white : .black
+        let foreground: Color = (usesDarkSurface || colorScheme == .dark) ? .white : .black
         let mirrored = edge == .right
         let alignment: Alignment = mirrored ? .trailing : .leading
         let scale = layout.scale
@@ -2168,8 +2244,15 @@ private struct MiniPlayerStashPill: View {
             .overlay(alignment: mirrored ? .leading : .trailing) { arrow }
 
         return content
-            .background { MiniPlayerPanelSurface(cornerRadius: screenRadius) }
             .clipShape(shape)
+            .background {
+                MiniPlayerPanelSurface(
+                    cornerRadius: innerRadius,
+                    shape: shape,
+                    clipsHostSurface: true,
+                    frostAmount: frostAmount
+                )
+            }
             .frame(width: layout.width, height: layout.height, alignment: alignment)
             .animation(LyricsMotion.isReduced ? .easeOut(duration: 0.12) : .smooth(duration: 0.22), value: showsArrow)
     }
@@ -2242,8 +2325,12 @@ private extension MiniPlayerMorphStage {
         let isMostlyExpanded = (t12 > 0.5)
         let isMostlyMini = (t01 < 0.35)
         let submode = presentation.expandedSubmode
-        let usesDarkSurface = false
-        let compactOnDark = (colorScheme == .dark)
+        let usesDarkSurface = droplet.droppyPanelUsesDarkSurface
+        let compactOnDark = usesDarkSurface || (colorScheme == .dark)
+        // Below ~100pt height (Mini), macOS Liquid Glass switches from large-panel frost to clear
+        // small-control lensing. Crossfade Droppy's `.popover` frost veil smoothly as `t01 -> 0`
+        // so Mini matches Compact's frost while leaving Compact (`t01 == 1`) untouched.
+        let miniFrostAmount = droplet.droppySmallSurfaceFrostAmount * Double(1.0 - t01) * Double(1.0 - t12)
 
         // Apple HIG concentric cropping curve: keeps lush ~21–24pt rounded corners and clean
         // top-left inset during mid-morph, settling flush at Expanded Hero without a sharp-corner phase!
@@ -2328,12 +2415,9 @@ private extension MiniPlayerMorphStage {
         let expSubArtistInk: Color = Color.white.opacity(0.68)
 
         ZStack(alignment: .topLeading) {
-            // LAYER 0: Pure Droppy Panel Surface (Mini & Compact Liquid Glass)
-            // + Vertically Mirrored Blurred Artwork Reflection for Expanded Artwork (`s == 0`)
-            // + Live Waveform-Color Ambient Backdrop for Expanded Lyrics & Up Next (`s == 1`)
+            // LAYER 0: Expanded-only artwork and ambient backdrops. Keep the
+            // host glass outside these layers and their compositing effects.
             ZStack(alignment: .topLeading) {
-                MiniPlayerPanelSurface(cornerRadius: presentation.sizeTier.cornerRadius(scale: sc))
-
                 // Expanded Artwork Non-Lyrics Backdrop: single seamless upright+mirrored blurred canvas
                 // (upper square matches Hero 1:1; lower band reflects the cover vertically with zero seam).
                 if s < 0.99 && t12 > 0.01 {
@@ -2646,9 +2730,13 @@ private extension MiniPlayerMorphStage {
             }
         }
         .frame(width: cardW, height: cardH, alignment: .topLeading)
-        // Keep the card's edges sharp and the adjacent glass free of blur spill.
+        // Blur the artwork and controls as the card stashes, without filtering
+        // the host glass or changing its backdrop during the tier morph.
         .blur(radius: LyricsMotion.isReduced ? 0 : 14 * presentation.stashProgress * sc)
         .clipShape(cardShape)
+        .background {
+            MiniPlayerPanelSurface(cornerRadius: radius, shape: cardShape, frostAmount: miniFrostAmount)
+        }
         .background {
             outerOnlyShadow(shape: cardShape, width: cardW, height: cardH, isSubtle: false)
         }
@@ -2735,6 +2823,13 @@ private extension MiniPlayerMorphStage {
                 beginsGroup: true
             ) {
                 droplet.miniPlayerAlwaysOnTopBinding.wrappedValue.toggle()
+            },
+            DropletLiquidMenuItem(
+                title: "Translate lyrics",
+                systemImage: "translate",
+                isSelected: droplet.translationConfig.enabled
+            ) {
+                droplet.translationsEnabledBinding.wrappedValue.toggle()
             },
             DropletLiquidMenuItem(
                 title: "Mini player settings",

@@ -22,6 +22,8 @@ struct LyricInk: ShapeStyle {
     }
 }
 
+private let backingVocalAnimation = Animation.easeOut(duration: 0.30)
+
 private struct LyricsCursor: Equatable {
     let focus: Int
     let interludeUpcoming: Int?
@@ -29,19 +31,41 @@ private struct LyricsCursor: Equatable {
     let width: CGFloat
     let height: CGFloat
     let lyricsRevision: Int
+    let translationRevision: Int
     let fontWeightRaw: Int
     let fontSizeBucket: Int
     let bgScaleBucket: Int
+    let translationScaleBucket: Int
+    let translationWeightRaw: Int
     let dotsSlotHeightBucket: Int
+    let seekRevision: Int
+    let usesBackingReveal: Bool
+    let targetOffset: CGFloat
 }
 
-private struct StageClockTrigger: Equatable {
+struct StageClockTrigger: Equatable {
     let isOpen: Bool
     let isPlaying: Bool
     let playbackRate: Double
     let lyricsRevision: Int
     let seekRevision: Int
     let clockRevision: Int
+    let revealsBackingVocals: Bool
+
+    @MainActor init(song: LyricsPlaybackModel, isOpen: Bool) {
+        self.isOpen = isOpen
+        isPlaying = song.isPlaying
+        playbackRate = song.playbackRate
+        lyricsRevision = song.lyricsRevision
+        seekRevision = song.seekRevision
+        clockRevision = song.clockRevision
+        revealsBackingVocals = song.revealsBackingVocals
+    }
+
+    func continuesPlayback(from old: Self) -> Bool {
+        isOpen && old.isOpen && isPlaying && old.isPlaying && revealsBackingVocals && old.revealsBackingVocals
+            && lyricsRevision == old.lyricsRevision && seekRevision == old.seekRevision
+    }
 }
 
 /// Event-driven scheduler that wakes `ExpandedLyricsStage` ONLY on exact lyric line start/end
@@ -52,25 +76,22 @@ final class LyricsStageClock {
     var activeSet: Set<Int> = []
     var focus: Int = 0
     var interlude: InstrumentalInterlude?
+    var backingThrough: Double?
     @ObservationIgnored var hasSynced = false
+    @ObservationIgnored private var backingStarts: [Double] = []
+    @ObservationIgnored private var backingRevision: Int?
 
     @ObservationIgnored private var wakeItem: DispatchWorkItem?
     @ObservationIgnored private var scheduledGeneration = 0
 
-    func sync(song: LyricsPlaybackModel, isOpen: Bool) {
+    func sync(song: LyricsPlaybackModel, isOpen: Bool, animateBacking: Bool = false) {
         cancel()
         hasSynced = true
-        guard case .loaded(let lines, let synced, _) = song.lyrics, !lines.isEmpty else {
+        guard case .loaded(let lines, true, _) = song.lyrics, !lines.isEmpty else {
             if !activeSet.isEmpty { activeSet = [] }
             if focus != 0 { focus = 0 }
             if interlude != nil { interlude = nil }
-            return
-        }
-
-        guard synced else {
-            if !activeSet.isEmpty { activeSet = [] }
-            if focus != 0 { focus = 0 }
-            if interlude != nil { interlude = nil }
+            if backingThrough != nil { backingThrough = nil }
             return
         }
 
@@ -82,8 +103,32 @@ final class LyricsStageClock {
         if focus != nextFocus { focus = nextFocus }
         if interlude != nextInterlude { interlude = nextInterlude }
 
+        var nextBacking: Double?
+        if song.revealsBackingVocals {
+            if backingRevision != song.lyricsRevision {
+                backingStarts = lines.compactMap(\.backingVocalStart).filter(\.isFinite).sorted()
+                backingRevision = song.lyricsRevision
+            }
+            var lo = 0, hi = backingStarts.count
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if backingStarts[mid] <= pos { lo = mid + 1 } else { hi = mid }
+            }
+            let through = lo > 0 ? backingStarts[lo - 1] : nil
+            if backingThrough != through {
+                let advancing = through.map { $0 > (backingThrough ?? -.infinity) } ?? false
+                withAnimation(animateBacking && advancing && !LyricsMotion.isReduced ? backingVocalAnimation : nil) {
+                    backingThrough = through
+                }
+            }
+            if lo < backingStarts.count { nextBacking = backingStarts[lo] }
+        } else if backingThrough != nil {
+            backingThrough = nil
+        }
+
         guard isOpen, song.isPlaying else { return }
-        guard let nextTime = song.lyrics.nextTransitionTime(after: pos) else { return }
+        let nextLine = song.lyrics.nextTransitionTime(after: pos)
+        guard let nextTime = [nextLine, nextBacking].compactMap({ $0 }).min() else { return }
 
         let rate = max(0.25, song.playbackRate)
         // Schedule slightly past the boundary (+12 ms) so the wake-up always lands on the new state.
@@ -92,7 +137,7 @@ final class LyricsStageClock {
         let gen = scheduledGeneration
         let item = DispatchWorkItem { [weak self, weak song] in
             guard let self, let song, self.scheduledGeneration == gen else { return }
-            self.sync(song: song, isOpen: isOpen)
+            self.sync(song: song, isOpen: isOpen, animateBacking: song.isPlaying)
         }
         wakeItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
@@ -148,14 +193,7 @@ struct ExpandedLyricsStage: View {
     }
 
     var body: some View {
-        let clockTrigger = StageClockTrigger(
-            isOpen: isOpen,
-            isPlaying: song.isPlaying,
-            playbackRate: song.playbackRate,
-            lyricsRevision: song.lyricsRevision,
-            seekRevision: song.seekRevision,
-            clockRevision: song.clockRevision
-        )
+        let clockTrigger = StageClockTrigger(song: song, isOpen: isOpen)
 
         Group {
             if !song.hasTrack {
@@ -201,8 +239,8 @@ struct ExpandedLyricsStage: View {
         .onAppear {
             stageClock.sync(song: song, isOpen: isOpen)
         }
-        .onChange(of: clockTrigger) { _, _ in
-            stageClock.sync(song: song, isOpen: isOpen)
+        .onChange(of: clockTrigger) { old, next in
+            stageClock.sync(song: song, isOpen: isOpen, animateBacking: next.continuesPlayback(from: old))
         }
         .onDisappear {
             stageClock.cancel()
@@ -213,16 +251,34 @@ struct ExpandedLyricsStage: View {
     private func loadedStage(lines: [LyricLine], synced: Bool, credit: LyricsCredit?, lyricsRevision: Int) -> some View {
         let weight = song.lyricFontWeight
         let bgScale = song.bgLyricFontScale
+        let trConfig = song.translationConfig
+        let activeTranslations: [Int: String] = trConfig.enabled ? song.translations : [:]
+        let activeTrRevision: Int = (trConfig.enabled && !activeTranslations.isEmpty) ? song.translationRevision : 0
         let dotsConfig = song.instrumentalDotsConfig
         let effectiveFontScale = fontScale
-        let layout = LyricsLayout.cached(for: lines, revision: lyricsRevision, width: stageWidth, fontScale: effectiveFontScale, bgScale: bgScale, weight: weight)
+        let layout = LyricsLayout.cached(
+            for: lines,
+            revision: lyricsRevision,
+            width: stageWidth,
+            fontScale: effectiveFontScale,
+            bgScale: bgScale,
+            weight: weight,
+            translations: activeTranslations,
+            translationRevision: activeTrRevision,
+            translationScale: trConfig.fontScale,
+            translationWeight: trConfig.fontWeight
+        )
         let usePlusLighterLyrics = (inkBase == .white) || (inkBase == nil && colorScheme == .dark)
         let currentAnchorY = anchorY
         let currentHeight = stageHeight
         let currentWidth = stageWidth
         let fadeHeight = edgeFadeHeight
         let creditFooterExtra: CGFloat = credit != nil ? 44 : 0
-        let creditContentY: CGFloat = (layout.lines.last.map { $0.originY + $0.height } ?? LyricsLayout.topPadding) + 22
+        let usesBackingReveal = synced && song.revealsBackingVocals
+        let backingThrough = stageClock.hasSynced ? stageClock.backingThrough : song.position(at: .now)
+        let backing = usesBackingReveal ? layout.backingVocalLayout(through: backingThrough) : BackingVocalLayout()
+        let creditContentY = (layout.lines.last.map { $0.originY + $0.height } ?? LyricsLayout.topPadding)
+            - backing.removedHeight + 22
 
         let activeSet: Set<Int> = synced
             ? (stageClock.hasSynced ? stageClock.activeSet : song.lyrics.activeIndices(at: song.position(at: .now)))
@@ -239,17 +295,28 @@ struct ExpandedLyricsStage: View {
         let targetOffset: CGFloat = {
             guard synced, !layout.lines.isEmpty else { return LyricsLayout.topPadding }
             if let activeInterlude, activeInterlude.upcomingLineIndex < layout.lines.count {
-                let dotsMidY = layout.lines[activeInterlude.upcomingLineIndex].originY + dotsRowH * 0.5
+                let idx = activeInterlude.upcomingLineIndex
+                let dotsMidY = layout.lines[idx].originY - backing.shift(before: idx) + dotsRowH * 0.5
                 return currentAnchorY - dotsMidY
             }
-            return focus < layout.lines.count ? (currentAnchorY - layout.lines[focus].midY) : LyricsLayout.topPadding
+            let placed = layout.lines[focus]
+            // Anchor the lead + always-visible translation, not the changing backing vocal slot below them.
+            let anchorHeight: CGFloat = {
+                guard usesBackingReveal else { return placed.height }
+                if let main = placed.main {
+                    return placed.translation.map { $0.originY + $0.height } ?? main.height
+                }
+                return max(0, placed.height - backing.hiddenHeight(at: focus))
+            }()
+            return currentAnchorY - (placed.originY - backing.shift(before: focus) + anchorHeight * 0.5)
         }()
         let baseOffset = (isOpen && isTrackingLive) ? (displayOffset ?? targetOffset) : targetOffset
         let effectiveOffset = baseOffset + browseState.lyricsBrowseOffset
         let prevEffective = (isOpen && isTrackingLive ? (previousOffset ?? baseOffset) : targetOffset) + browseState.lyricsBrowseOffset
         let visible = layout.visibleRange(
             minY: -max(effectiveOffset, prevEffective) - 180,
-            maxY: -min(effectiveOffset, prevEffective) + currentHeight + 180
+            maxY: -min(effectiveOffset, prevEffective) + currentHeight + 180,
+            backing: backing
         )
         let _ = geometryState.update(
             lines: lines,
@@ -259,7 +326,8 @@ struct ExpandedLyricsStage: View {
             viewportSize: CGSize(width: currentWidth, height: currentHeight),
             extraFooterHeight: creditFooterExtra + (activeInterlude != nil ? interludeShiftStep : 0),
             interludeUpcomingIndex: activeInterlude?.upcomingLineIndex,
-            interludeSlotHeight: activeInterlude != nil ? interludeShiftStep : 0
+            interludeSlotHeight: activeInterlude != nil ? interludeShiftStep : 0,
+            backing: backing
         )
         let hoveredID = interactionFeedback.hoveredLineID
         let pressedID = interactionFeedback.pressedLineID
@@ -273,15 +341,22 @@ struct ExpandedLyricsStage: View {
             width: currentWidth.rounded(),
             height: currentHeight.rounded(),
             lyricsRevision: lyricsRevision,
+            translationRevision: activeTrRevision,
             fontWeightRaw: weight.rawValue,
             fontSizeBucket: Int((effectiveFontScale * 1000).rounded()),
             bgScaleBucket: Int((bgScale * 100).rounded()),
-            dotsSlotHeightBucket: Int(dotsRowH.rounded())
+            translationScaleBucket: Int((trConfig.fontScale * 100).rounded()),
+            translationWeightRaw: trConfig.fontWeight.rawValue,
+            dotsSlotHeightBucket: Int(dotsRowH.rounded()),
+            seekRevision: song.seekRevision,
+            usesBackingReveal: usesBackingReveal,
+            targetOffset: targetOffset
         )
 
         ZStack(alignment: .topLeading) {
             if let activeInterlude, activeInterlude.upcomingLineIndex < layout.lines.count {
-                let dotsY = layout.lines[activeInterlude.upcomingLineIndex].originY + effectiveOffset
+                let idx = activeInterlude.upcomingLineIndex
+                let dotsY = layout.lines[idx].originY - backing.shift(before: idx) + effectiveOffset
                 InstrumentalProgressDotsView(
                     song: song,
                     interlude: activeInterlude,
@@ -318,8 +393,10 @@ struct ExpandedLyricsStage: View {
                     return abs(line.id - focus)
                 }()
                 let interludeShiftY: CGFloat = (activeInterlude.map { idx >= $0.upcomingLineIndex } ?? false) ? interludeShiftStep : 0
-                let yPos = placed.originY + interludeShiftY + effectiveOffset
-                let inViewport = yPos + placed.height >= -20 && yPos <= currentHeight + 20
+                let hiddenHeight = backing.hiddenHeight(at: idx)
+                let baseRowY = placed.originY - backing.shift(before: idx) + effectiveOffset
+                let yPos = baseRowY + interludeShiftY
+                let inViewport = yPos + max(0, placed.height - hiddenHeight) >= -20 && yPos <= currentHeight + 20
                 let blurRadius: CGFloat = (!isOpen || !synced || isCurrent || isHovered || isPressed || browseState.isBrowsingLyrics || !inViewport)
                     ? 0
                     : min(3.4, 0.85 + CGFloat(distance) * 0.85)
@@ -347,16 +424,21 @@ struct ExpandedLyricsStage: View {
                     nsFont: layout.nsFont,
                     bgFontSize: layout.bgFontSize,
                     bgNSFont: layout.bgNSFont,
+                    translationFontSize: layout.translationFontSize,
+                    translationFontWeight: trConfig.fontWeight,
                     fontWeight: weight,
                     isCurrent: isCurrent,
                     isOpen: isOpen,
                     synced: synced,
+                    backingVocalShown: usesBackingReveal ? hiddenHeight == 0 : nil,
                     opacity: opacity,
                     blurRadius: blurRadius,
                     inkBase: inkBase
                 )
-                .offset(x: LyricsLayout.horizontalPadding, y: yPos)
-                .animation(LyricsMotion.isReduced ? .easeOut(duration: 0.14) : .spring(response: 0.44, dampingFraction: 0.88), value: interludeShiftY)
+                .offset(x: LyricsLayout.horizontalPadding, y: baseRowY)
+                .animation(LyricsMotion.isReduced ? .easeOut(duration: 0.14) : .spring(response: 0.44, dampingFraction: 0.88)) { content in
+                    content.offset(y: interludeShiftY)
+                }
             }
 
             if showCredit, let credit {
@@ -383,40 +465,25 @@ struct ExpandedLyricsStage: View {
         .blendMode(usePlusLighterLyrics ? .plusLighter : .normal)
         .onAppear {
             stageClock.sync(song: song, isOpen: isOpen)
-            let initialFocus = synced ? min(stageClock.focus, max(0, layout.lines.count - 1)) : 0
-            let initialOffset: CGFloat = {
-                guard synced, !layout.lines.isEmpty else { return LyricsLayout.topPadding }
-                if let il = stageClock.interlude, il.upcomingLineIndex < layout.lines.count {
-                    return currentAnchorY - (layout.lines[il.upcomingLineIndex].originY + dotsRowH * 0.5)
-                }
-                return initialFocus < layout.lines.count ? (currentAnchorY - layout.lines[initialFocus].midY) : LyricsLayout.topPadding
-            }()
-            snapOffset(initialOffset, tracking: isOpen)
+            snapOffset(targetOffset, tracking: isOpen)
         }
         .onChange(of: cursor) { old, next in
-            let nextWeight = LyricFontWeightOption(rawValue: next.fontWeightRaw) ?? .semibold
-            let nextScale = CGFloat(next.fontSizeBucket) / 1000.0
-            let nextBgScale = CGFloat(next.bgScaleBucket) / 100.0
-            let freshLayout = LyricsLayout.cached(for: lines, revision: next.lyricsRevision, width: next.width, fontScale: nextScale, bgScale: nextBgScale, weight: nextWeight)
-            let nextSlotH = CGFloat(next.dotsSlotHeightBucket)
-            let nextAnchor = next.height * (next.height < 100 ? 0.48 : 0.42)
-            let nextOffset: CGFloat = {
-                guard synced, !freshLayout.lines.isEmpty else { return LyricsLayout.topPadding }
-                if let upcoming = next.interludeUpcoming, upcoming < freshLayout.lines.count {
-                    return nextAnchor - (freshLayout.lines[upcoming].originY + nextSlotH * 0.5)
-                }
-                return next.focus < freshLayout.lines.count ? (nextAnchor - freshLayout.lines[next.focus].midY) : LyricsLayout.topPadding
-            }()
+            let nextOffset = next.targetOffset
             if old.lyricsRevision != next.lyricsRevision {
                 browseState.resetLyricsBrowse(animated: false)
                 snapOffset(nextOffset, tracking: next.isOpen)
             } else if !next.isOpen {
                 snapOffset(nextOffset, tracking: false)
-            } else if !old.isOpen || old.width != next.width || old.height != next.height || old.fontWeightRaw != next.fontWeightRaw || old.fontSizeBucket != next.fontSizeBucket || old.bgScaleBucket != next.bgScaleBucket || old.dotsSlotHeightBucket != next.dotsSlotHeightBucket || !isTrackingLive || LyricsMotion.isReduced {
+            } else if !old.isOpen || old.width != next.width || old.height != next.height || old.fontWeightRaw != next.fontWeightRaw || old.fontSizeBucket != next.fontSizeBucket || old.bgScaleBucket != next.bgScaleBucket || old.translationScaleBucket != next.translationScaleBucket || old.translationWeightRaw != next.translationWeightRaw || old.dotsSlotHeightBucket != next.dotsSlotHeightBucket || old.usesBackingReveal != next.usesBackingReveal || !isTrackingLive || LyricsMotion.isReduced {
                 snapOffset(nextOffset, tracking: true)
-            } else if synced, (old.focus != next.focus || old.interludeUpcoming != next.interludeUpcoming), abs((displayOffset ?? nextOffset) - nextOffset) > 0.5 {
+            } else if synced, abs((displayOffset ?? nextOffset) - nextOffset) > 0.5 {
+                let focusChanged = old.focus != next.focus || old.interludeUpcoming != next.interludeUpcoming
+                let translationsArrived = old.translationRevision != next.translationRevision
                 previousOffset = displayOffset ?? nextOffset
-                withAnimation(.spring(response: 0.44, dampingFraction: 0.88)) {
+                let animation: Animation? = focusChanged ? .spring(response: 0.44, dampingFraction: 0.88)
+                    : translationsArrived ? .easeOut(duration: 0.24)
+                    : old.seekRevision == next.seekRevision && song.isPlaying ? backingVocalAnimation : nil
+                withAnimation(animation) {
                     displayOffset = nextOffset
                 }
             }
@@ -433,10 +500,14 @@ struct LyricRow: View {
     let nsFont: NSFont
     let bgFontSize: CGFloat
     let bgNSFont: NSFont
+    let translationFontSize: CGFloat
+    let translationFontWeight: LyricFontWeightOption
     let fontWeight: LyricFontWeightOption
     let isCurrent: Bool
     let isOpen: Bool
     let synced: Bool
+    /// nil preserves the normal, always-visible backing vocal layout.
+    let backingVocalShown: Bool?
     let opacity: Double
     let blurRadius: CGFloat
     let inkBase: Color?
@@ -449,15 +520,18 @@ struct LyricRow: View {
         if song.lowPowerOptions.contains(.sharpLyrics) {
             row
         } else {
-            row.blur(radius: blurRadius)
-                .animation(transitionAnim, value: blurRadius)
+            // Scope the blur transition strictly to `.blur(radius:)` so it never hijacks
+            // the row's scroll spring or shifts child translations relative to `WordSyncedBlockView`.
+            row.animation(transitionAnim) { content in
+                content.blur(radius: blurRadius)
+            }
         }
     }
 
     private var usesSentenceHighlight: Bool { song.lowPowerOptions.contains(.sentenceLyrics) }
 
     private var row: some View {
-        VStack(alignment: .leading, spacing: LyricsLayout.bgTopGap) {
+        VStack(alignment: .leading, spacing: 0) {
             if let main = placed.main {
                 if synced, !usesSentenceHighlight, !main.spans.isEmpty {
                     WordSyncedBlockView(
@@ -482,51 +556,110 @@ struct LyricRow: View {
                         .font(.system(size: fontSize, weight: fontWeight.swiftUIWeight))
                         .tracking(LyricsLayout.tracking)
                         .lineSpacing(LyricsLayout.rowGap)
-                        .foregroundStyle(LyricInk(base: inkBase, opacity: opacity))
+                        .foregroundStyle(LyricInk(base: inkBase, opacity: 1.0))
                         .multilineTextAlignment(textAlignment)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(width: contentWidth, alignment: frameAlignment)
-                        .animation(transitionAnim, value: opacity)
+                        .animation(transitionAnim) { content in
+                            content.opacity(opacity)
+                        }
                         .modifier(sentenceLift(main))
                 }
             }
 
+            // On lead lines (`placed.main != nil`), translation sits directly beneath the lead lyric and is
+            // ALWAYS visible—never clipped or slid by the "Reveal backing vocals" setting.
+            if placed.main != nil, let tr = placed.translation {
+                translationRow(tr)
+                    .padding(.top, LyricsLayout.translationTopGap)
+            }
+
             if let bg = placed.background {
-                let litAlpha = placed.isBackgroundOnly ? 0.84 : 0.78
-                let bgInactive = opacity * (placed.isBackgroundOnly ? 0.86 : 0.76)
-                if synced, !usesSentenceHighlight, !bg.spans.isEmpty {
-                    WordSyncedBlockView(
-                        song: song,
-                        block: bg,
-                        lineID: placed.id,
-                        isBackground: true,
-                        lyricsRevision: lyricsRevision,
-                        contentWidth: contentWidth,
-                        isCurrent: isCurrent,
-                        isOpen: isOpen,
-                        fontSize: bgFontSize,
-                        nsFont: bgNSFont,
-                        tracking: LyricsLayout.bgTracking,
-                        litOpacity: litAlpha,
-                        dimOpacity: 0.25,
-                        inkBase: inkBase,
-                        inactiveOpacity: bgInactive
-                    )
+                let gap = placed.main == nil ? 0 : LyricsLayout.bgTopGap
+                if let shown = backingVocalShown {
+                    // For mixed lines, collapse ONLY the backing vocal below `main + translation`.
+                    // For backing-only lines (`placed.main == nil`), hide/reveal the whole row together.
+                    let bgOnlyTrExtra: CGFloat = (placed.main == nil)
+                        ? (placed.translation.map { LyricsLayout.translationTopGap + $0.height } ?? 0)
+                        : 0
+                    let slotHeight = gap + bg.height + bgOnlyTrExtra
+                    VStack(alignment: .leading, spacing: 0) {
+                        backingVocal(bg)
+                            .frame(height: bg.height, alignment: .top)
+                        if placed.main == nil, let tr = placed.translation {
+                            translationRow(tr)
+                                .padding(.top, LyricsLayout.translationTopGap)
+                        }
+                    }
+                    .padding(.top, gap)
+                    .offset(y: shown ? 0 : -slotHeight)
+                    .frame(height: shown ? slotHeight : 0, alignment: .top)
+                    .clipped()
+                    .accessibilityHidden(!shown)
                 } else {
-                    Text(bg.wrappedText)
-                        .font(.system(size: bgFontSize, weight: fontWeight.bgSwiftUIWeight))
-                        .tracking(LyricsLayout.bgTracking)
-                        .lineSpacing(LyricsLayout.bgRowGap)
-                        .foregroundStyle(LyricInk(base: inkBase, opacity: bgInactive))
-                        .multilineTextAlignment(textAlignment)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(width: contentWidth, alignment: frameAlignment)
-                        .animation(transitionAnim, value: opacity)
-                        .modifier(sentenceLift(bg))
+                    backingVocal(bg).padding(.top, gap)
+                    if placed.main == nil, let tr = placed.translation {
+                        translationRow(tr)
+                            .padding(.top, LyricsLayout.translationTopGap)
+                    }
                 }
             }
         }
         .frame(width: contentWidth, alignment: frameAlignment)
+    }
+
+    @ViewBuilder
+    private func translationRow(_ tr: PlacedBlock) -> some View {
+        let trOpacity: Double = !synced ? 0.72 : (isCurrent ? 0.80 : (opacity * 0.74))
+        Text(tr.wrappedText)
+            .font(.system(size: translationFontSize, weight: translationFontWeight.swiftUIWeight))
+            .tracking(LyricsLayout.translationTracking)
+            .lineSpacing(LyricsLayout.translationRowGap)
+            .foregroundStyle(LyricInk(base: inkBase, opacity: 1.0))
+            .multilineTextAlignment(textAlignment)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(width: contentWidth, alignment: frameAlignment)
+            .animation(transitionAnim) { content in
+                content.opacity(trOpacity)
+            }
+    }
+
+    @ViewBuilder
+    private func backingVocal(_ bg: PlacedBlock) -> some View {
+        let litAlpha = placed.isBackgroundOnly ? 0.84 : 0.78
+        let bgInactive = opacity * (placed.isBackgroundOnly ? 0.86 : 0.76)
+        if synced, !usesSentenceHighlight, !bg.spans.isEmpty {
+            WordSyncedBlockView(
+                song: song,
+                block: bg,
+                lineID: placed.id,
+                isBackground: true,
+                lyricsRevision: lyricsRevision,
+                contentWidth: contentWidth,
+                isCurrent: isCurrent,
+                isOpen: isOpen,
+                fontSize: bgFontSize,
+                nsFont: bgNSFont,
+                tracking: LyricsLayout.bgTracking,
+                litOpacity: litAlpha,
+                dimOpacity: 0.25,
+                inkBase: inkBase,
+                inactiveOpacity: bgInactive
+            )
+        } else {
+            Text(bg.wrappedText)
+                .font(.system(size: bgFontSize, weight: fontWeight.bgSwiftUIWeight))
+                .tracking(LyricsLayout.bgTracking)
+                .lineSpacing(LyricsLayout.bgRowGap)
+                .foregroundStyle(LyricInk(base: inkBase, opacity: 1.0))
+                .multilineTextAlignment(textAlignment)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(width: contentWidth, alignment: frameAlignment)
+                .animation(transitionAnim) { content in
+                    content.opacity(bgInactive)
+                }
+                .modifier(sentenceLift(bg))
+        }
     }
 
     private func sentenceLift(_ block: PlacedBlock) -> SentenceLyricLift {

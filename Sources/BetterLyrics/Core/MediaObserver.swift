@@ -907,6 +907,7 @@ public final class LyricsController {
     private var currentPollInterval: TimeInterval = 0
     private var pollTask: Task<Void, Never>?
     private var lyricsTask: Task<Void, Never>?
+    private var translationTask: Task<Void, Never>?
     private var artworkTask: Task<Void, Never>?
     private var queueTask: Task<Void, Never>?
     private var loseSongWorkItem: DispatchWorkItem?
@@ -940,6 +941,7 @@ public final class LyricsController {
     private var lastQuantizedPollDate: Date?
     private var lastQuantizedAdvanceDate: Date?
     private var lastLyricsKey = ""
+    private var lastTranslationKey = ""
     private var deniedBackoffUntil: [MediaSourceApp: Date] = [:]
 
     /// Becomes `true` after the first live media poll finishes so preview/harness mounts stay expanded
@@ -1014,6 +1016,8 @@ public final class LyricsController {
         pollTask = nil
         lyricsTask?.cancel()
         lyricsTask = nil
+        translationTask?.cancel()
+        translationTask = nil
         artworkTask?.cancel()
         artworkTask = nil
         queueTask?.cancel()
@@ -1365,8 +1369,24 @@ public final class LyricsController {
 
     public func retryLyrics() {
         guard song.hasTrack, !song.title.isEmpty else { return }
+        let key = LyricsClient.cacheKey(title: song.title, artist: song.artist, videoID: song.videoID)
         LyricsClient.clearCache(title: song.title, artist: song.artist, videoID: song.videoID)
+        LyricsTranslator.clearCache(forTrackKey: key)
+        lastTranslationKey = ""
         syncLyricsForCurrentSong(force: true, bypassCache: true)
+    }
+
+    public func translationSettingsDidChange() {
+        if !song.translationConfig.enabled {
+            translationTask?.cancel()
+            translationTask = nil
+            lastTranslationKey = ""
+            if !song.translations.isEmpty {
+                song.translations = [:]
+            }
+            return
+        }
+        syncTranslationsForCurrentSong(force: true)
     }
 
     public func refreshNow() {
@@ -1984,11 +2004,14 @@ public final class LyricsController {
             guard let self else { return }
             self.lyricsTask?.cancel()
             self.lyricsTask = nil
+            self.translationTask?.cancel()
+            self.translationTask = nil
             self.artworkTask?.cancel()
             self.artworkTask = nil
             self.queueTask?.cancel()
             self.queueTask = nil
             self.lastLyricsKey = ""
+            self.lastTranslationKey = ""
             self.lastArtworkTrackKey = ""
             self.lastArtworkURLString = nil
             self.lastReportedElapsed = -1
@@ -2022,6 +2045,7 @@ public final class LyricsController {
             self.song.upNextQueue = []
             self.song.isLoadingQueue = false
             self.song.lyrics = .idle
+            if !self.song.translations.isEmpty { self.song.translations = [:] }
             self.song.move(to: 0, notify: true)
             self.loseSongWorkItem = nil
             self.onDiscreteStateChange?()
@@ -2046,16 +2070,26 @@ public final class LyricsController {
 
     private func syncLyricsForCurrentSong(force: Bool = false, bypassCache: Bool = false) {
         let key = LyricsClient.cacheKey(title: song.title, artist: song.artist, videoID: song.videoID)
-        if !force, key == lastLyricsKey, song.lyrics != .idle { return }
+        if !force, key == lastLyricsKey, song.lyrics != .idle {
+            syncTranslationsForCurrentSong()
+            return
+        }
         if !bypassCache, !force, let hit = LyricsClient.cached(title: song.title, artist: song.artist, videoID: song.videoID) {
             lastLyricsKey = key
+            if !song.translations.isEmpty { song.translations = [:] }
+            lastTranslationKey = ""
             withAnimation(LyricsMotion.animation) { song.lyrics = hit }
+            syncTranslationsForCurrentSong()
             onDiscreteStateChange?()
             return
         }
         guard !song.title.isEmpty else { return }
         lastLyricsKey = key
+        lastTranslationKey = ""
         lyricsTask?.cancel()
+        translationTask?.cancel()
+        translationTask = nil
+        if !song.translations.isEmpty { song.translations = [:] }
         song.lyrics = .loading
         onDiscreteStateChange?()
 
@@ -2076,7 +2110,74 @@ public final class LyricsController {
             await MainActor.run {
                 guard let self, !Task.isCancelled, self.lastLyricsKey == key else { return }
                 withAnimation(LyricsMotion.animation) { self.song.lyrics = result }
+                self.syncTranslationsForCurrentSong(bypassCache: bypassCache)
                 self.onDiscreteStateChange?()
+            }
+        }
+    }
+
+    private func syncTranslationsForCurrentSong(force: Bool = false, bypassCache: Bool = false) {
+        let config = song.translationConfig
+        guard config.enabled,
+              case .loaded(let lines, _, _) = song.lyrics,
+              !lines.isEmpty else {
+            translationTask?.cancel()
+            translationTask = nil
+            lastTranslationKey = ""
+            if !song.translations.isEmpty { song.translations = [:] }
+            return
+        }
+
+        let trackKey = LyricsClient.cacheKey(title: song.title, artist: song.artist, videoID: song.videoID)
+        let targetLang = config.targetLanguage
+        let trKey = "\(trackKey)|\(targetLang.resolvedCode.lowercased())|\(song.lyricsRevision)"
+        if !force, !bypassCache, trKey == lastTranslationKey { return }
+
+        if !bypassCache, let cached = LyricsTranslator.cached(trackKey: trackKey, language: targetLang) {
+            translationTask?.cancel()
+            translationTask = nil
+            lastTranslationKey = trKey
+            if song.translations != cached {
+                withAnimation(LyricsMotion.animation) {
+                    song.translations = cached
+                }
+            }
+            return
+        }
+
+        lastTranslationKey = trKey
+        translationTask?.cancel()
+        if !song.translations.isEmpty { song.translations = [:] }
+
+        let expectedLyricsRev = song.lyricsRevision
+        translationTask = Task { [weak self] in
+            let result = await LyricsTranslator.translate(
+                lines: lines,
+                trackKey: trackKey,
+                language: targetLang,
+                bypassCache: bypassCache
+            )
+            await MainActor.run {
+                guard let self,
+                      !Task.isCancelled,
+                      self.lastTranslationKey == trKey,
+                      self.song.lyricsRevision == expectedLyricsRev,
+                      self.song.translationConfig.enabled else { return }
+                if !result.succeeded {
+                    // Transient network / provider failure: keep any partial embedded translations and
+                    // allow a retry after a short cooldown instead of locking the track empty forever.
+                    self.host?.log.notice("Lyrics translation unavailable for \(self.song.title); will retry later")
+                    let failedKey = trKey
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
+                        guard let self, self.lastTranslationKey == failedKey else { return }
+                        self.lastTranslationKey = ""
+                    }
+                }
+                if self.song.translations != result.translations {
+                    withAnimation(LyricsMotion.animation) {
+                        self.song.translations = result.translations
+                    }
+                }
             }
         }
     }

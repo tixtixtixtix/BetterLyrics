@@ -15,6 +15,7 @@ final class LyricsStageGeometryState {
     var extraFooterHeight: CGFloat = 0
     var interludeUpcomingIndex: Int?
     var interludeSlotHeight: CGFloat = 0
+    var backing = BackingVocalLayout()
 
     var hasLoadedLines: Bool { !lines.isEmpty && layout != nil }
 
@@ -26,7 +27,8 @@ final class LyricsStageGeometryState {
         viewportSize: CGSize,
         extraFooterHeight: CGFloat,
         interludeUpcomingIndex: Int? = nil,
-        interludeSlotHeight: CGFloat = 0
+        interludeSlotHeight: CGFloat = 0,
+        backing: BackingVocalLayout = BackingVocalLayout()
     ) {
         self.lines = lines
         self.synced = synced
@@ -36,6 +38,7 @@ final class LyricsStageGeometryState {
         self.extraFooterHeight = extraFooterHeight
         self.interludeUpcomingIndex = interludeUpcomingIndex
         self.interludeSlotHeight = interludeSlotHeight
+        self.backing = backing
     }
 
     func clear() {
@@ -46,6 +49,7 @@ final class LyricsStageGeometryState {
         extraFooterHeight = 0
         interludeUpcomingIndex = nil
         interludeSlotHeight = 0
+        backing = BackingVocalLayout()
     }
 }
 
@@ -273,18 +277,23 @@ private final class LyricsInteractionNSView: NSView {
         let width = max(80, viewportSize.width)
         let height = max(60, viewportSize.height)
         let anchorY = height * (height < 100 ? 0.48 : 0.42)
+        let trConfig = song.translationConfig
+        let activeTr: [Int: String] = trConfig.enabled ? song.translations : [:]
         let layout = geometryState?.layout ?? LyricsLayout.cached(
             for: lines,
             revision: song.lyricsRevision,
             width: width,
             fontScale: fontScale,
             bgScale: song.bgLyricFontScale,
-            weight: song.lyricFontWeight
+            weight: song.lyricFontWeight,
+            translations: activeTr,
+            translationRevision: (trConfig.enabled && !activeTr.isEmpty) ? song.translationRevision : 0,
+            translationScale: trConfig.fontScale,
+            translationWeight: trConfig.fontWeight
         )
         let focus = synced ? (song.lyrics.focusIndex(at: song.position(at: .now)) ?? 0) : 0
-        let baseOffset = synced && focus < layout.lines.count
-            ? anchorY - layout.lines[focus].midY
-            : LyricsLayout.topPadding
+        let baseOffset = geometryState?.layout != nil ? (geometryState?.baseOffset ?? LyricsLayout.topPadding)
+            : synced && focus < layout.lines.count ? anchorY - layout.lines[focus].midY : LyricsLayout.topPadding
         let delta = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.scrollingDeltaY * 14
         let footerExtra = geometryState?.extraFooterHeight ?? 0
         browseState.scrollLyrics(
@@ -292,7 +301,7 @@ private final class LyricsInteractionNSView: NSView {
             synced: synced,
             viewportHeight: height,
             anchorY: anchorY,
-            contentHeight: layout.totalHeight + footerExtra,
+            contentHeight: max(LyricsLayout.topPadding, layout.totalHeight - (geometryState?.backing.removedHeight ?? 0)) + footerExtra,
             baseOffset: baseOffset
         )
     }
@@ -426,9 +435,13 @@ private final class LyricsInteractionNSView: NSView {
         let interludeIdx = geometryState.interludeUpcomingIndex
         let interludeShift = geometryState.interludeSlotHeight
         func shiftedOriginY(_ idx: Int) -> CGFloat {
-            let base = layout.lines[idx].originY
+            let base = layout.lines[idx].originY - geometryState.backing.shift(before: idx)
             if let interludeIdx, idx >= interludeIdx { return base + interludeShift }
             return base
+        }
+
+        func visibleHeight(_ idx: Int) -> CGFloat {
+            max(0, layout.lines[idx].height - geometryState.backing.hiddenHeight(at: idx))
         }
 
         // Binary search for the first line whose bottom reaches `contentY`.
@@ -437,8 +450,7 @@ private final class LyricsInteractionNSView: NSView {
         var firstCandidate = count
         while lo <= hi {
             let mid = (lo + hi) / 2
-            let placed = layout.lines[mid]
-            if shiftedOriginY(mid) + placed.height + pad >= contentY {
+            if shiftedOriginY(mid) + visibleHeight(mid) + pad >= contentY {
                 firstCandidate = mid
                 hi = mid - 1
             } else {
@@ -450,11 +462,11 @@ private final class LyricsInteractionNSView: NSView {
         var bestDistance = CGFloat.greatestFiniteMagnitude
         var idx = firstCandidate
         while idx < count {
-            let placed = layout.lines[idx]
             let y0 = shiftedOriginY(idx)
+            let height = visibleHeight(idx)
             if y0 - pad > contentY { break }
-            if contentY >= y0 - pad && contentY <= y0 + placed.height + pad {
-                let midY = y0 + placed.height * 0.5
+            if height > 0 && contentY >= y0 - pad && contentY <= y0 + height + pad {
+                let midY = y0 + height * 0.5
                 let dist = abs(contentY - midY)
                 if dist < bestDistance {
                     bestDistance = dist

@@ -91,6 +91,8 @@ public struct LyricLine: Identifiable, Equatable, Sendable {
     public let alignment: LyricAlignment
     public let isBackgroundOnly: Bool
     public let background: BackgroundVocal?
+    /// Native translations embedded in TTML (`ttm:role="x-translation"`), keyed by lowercased language code (`""` if unspecified).
+    public let embeddedTranslations: [String: String]
 
     public init(
         id: Int,
@@ -100,7 +102,8 @@ public struct LyricLine: Identifiable, Equatable, Sendable {
         spans: [LyricSpan],
         alignment: LyricAlignment = .leading,
         isBackgroundOnly: Bool = false,
-        background: BackgroundVocal? = nil
+        background: BackgroundVocal? = nil,
+        embeddedTranslations: [String: String] = [:]
     ) {
         self.id = id
         self.start = start
@@ -111,9 +114,17 @@ public struct LyricLine: Identifiable, Equatable, Sendable {
         self.alignment = alignment
         self.isBackgroundOnly = isBackgroundOnly
         self.background = background
+        self.embeddedTranslations = embeddedTranslations
     }
 
     public var hasWordTiming: Bool { !spans.isEmpty }
+
+    var backingVocalStart: Double? {
+        if let background, !background.text.isEmpty {
+            return background.spans.first?.start ?? background.start
+        }
+        return isBackgroundOnly ? (spans.first?.start ?? start) : nil
+    }
 
     public static func groupWords(_ spans: [LyricSpan]) -> [LyricWord] {
         guard !spans.isEmpty else { return [] }
@@ -481,7 +492,24 @@ public struct PlacedLine: Sendable {
     public let alignment: LyricAlignment
     public let isBackgroundOnly: Bool
     public let main: PlacedBlock?
+    public let translation: PlacedBlock?
     public let background: PlacedBlock?
+}
+
+/// Cumulative height removed by unrevealed backing vocals. The expensive text
+/// layout stays cached; this projection changes only at vocal starts or seeks.
+struct BackingVocalLayout {
+    var removedBefore: [CGFloat] = []
+
+    func shift(before index: Int) -> CGFloat {
+        removedBefore.isEmpty ? 0 : removedBefore[index]
+    }
+
+    func hiddenHeight(at index: Int) -> CGFloat {
+        shift(before: index + 1) - shift(before: index)
+    }
+
+    var removedHeight: CGFloat { removedBefore.last ?? 0 }
 }
 
 @MainActor
@@ -492,8 +520,12 @@ public final class LyricsLayout {
     public let totalHeight: CGFloat
     public let fontSize: CGFloat
     public let bgFontSize: CGFloat
+    public let translationFontSize: CGFloat
     public let nsFont: NSFont
     public let bgNSFont: NSFont
+    public let translationNSFont: NSFont
+    private let backingStarts: [Double?]
+    private var backingProjection: (through: Double?, layout: BackingVocalLayout)?
 
     public static let fontSize: CGFloat = 19
     public static let miniPlayerFontScale: CGFloat = 1.16
@@ -503,6 +535,9 @@ public final class LyricsLayout {
     public static let bgTracking: CGFloat = -0.1
     public static let bgRowGap: CGFloat = 2
     public static let bgTopGap: CGFloat = 4
+    public static let translationTracking: CGFloat = -0.1
+    public static let translationRowGap: CGFloat = 2
+    public static let translationTopGap: CGFloat = 3
     public static let lineGap: CGFloat = 14
     public static let horizontalPadding: CGFloat = 15
     public static let topPadding: CGFloat = 16
@@ -513,10 +548,13 @@ public final class LyricsLayout {
 
     private struct RevisionCacheKey: Hashable {
         let revision: Int
+        let translationRevision: Int
         let width: Int
         let scaleBucket: Int
         let bgScaleBucket: Int
+        let translationScaleBucket: Int
         let weightRaw: Int
+        let translationWeightRaw: Int
     }
 
     // Bounded multi-entry caches so simultaneous shelf widget + pop-out + mini player widths never thrash each other.
@@ -525,21 +563,47 @@ public final class LyricsLayout {
     private static var revCacheOrder: [RevisionCacheKey] = []
     private static var revCacheEntries: [RevisionCacheKey: LyricsLayout] = [:]
 
-    /// Fast zero-allocation cache lookup keyed by monotonic lyrics revision, width, font scale, background scale, and weight.
+    /// Fast zero-allocation cache lookup keyed by monotonic lyrics/translation revisions, width, font scales, and weights.
     public static func cached(
         for lines: [LyricLine],
         revision: Int,
         width: CGFloat,
         fontScale: CGFloat = 1.0,
-        bgScale: CGFloat = 0.70,
-        weight: LyricFontWeightOption = .semibold
+        bgScale: CGFloat = 0.65,
+        weight: LyricFontWeightOption = .bold,
+        translations: [Int: String] = [:],
+        translationRevision: Int = 0,
+        translationScale: CGFloat = 0.65,
+        translationWeight: LyricFontWeightOption = .medium
     ) -> LyricsLayout {
         let bucketWidth = max(80, width.rounded())
         let scaleBucket = Int((fontScale * 100).rounded())
         let bgScaleBucket = Int((bgScale * 100).rounded())
-        let key = RevisionCacheKey(revision: revision, width: Int(bucketWidth), scaleBucket: scaleBucket, bgScaleBucket: bgScaleBucket, weightRaw: weight.rawValue)
+        let hasTranslations = !translations.isEmpty
+        let trRev = hasTranslations ? translationRevision : 0
+        let trScaleBucket = hasTranslations ? Int((translationScale * 100).rounded()) : 0
+        let trWeightRaw = hasTranslations ? translationWeight.rawValue : -1
+        let key = RevisionCacheKey(
+            revision: revision,
+            translationRevision: trRev,
+            width: Int(bucketWidth),
+            scaleBucket: scaleBucket,
+            bgScaleBucket: bgScaleBucket,
+            translationScaleBucket: trScaleBucket,
+            weightRaw: weight.rawValue,
+            translationWeightRaw: trWeightRaw
+        )
         if let hit = revCacheEntries[key] { return hit }
-        let built = LyricsLayout(lines: lines, width: bucketWidth, fontScale: fontScale, bgScale: bgScale, weight: weight)
+        let built = LyricsLayout(
+            lines: lines,
+            width: bucketWidth,
+            fontScale: fontScale,
+            bgScale: bgScale,
+            weight: weight,
+            translations: translations,
+            translationScale: translationScale,
+            translationWeight: translationWeight
+        )
         if revCacheOrder.count >= 20, let oldest = revCacheOrder.first {
             revCacheOrder.removeFirst()
             revCacheEntries.removeValue(forKey: oldest)
@@ -553,15 +617,29 @@ public final class LyricsLayout {
         for lines: [LyricLine],
         width: CGFloat,
         fontScale: CGFloat = 1.0,
-        bgScale: CGFloat = 0.70,
-        weight: LyricFontWeightOption = .semibold
+        bgScale: CGFloat = 0.65,
+        weight: LyricFontWeightOption = .bold,
+        translations: [Int: String] = [:],
+        translationScale: CGFloat = 0.65,
+        translationWeight: LyricFontWeightOption = .medium
     ) -> LyricsLayout {
         let bucketWidth = max(80, width.rounded())
         let scaleBucket = Int((fontScale * 100).rounded())
         let bgScaleBucket = Int((bgScale * 100).rounded())
-        let key = "\(Int(bucketWidth))|\(scaleBucket)|\(bgScaleBucket)|\(weight.rawValue)|\(lines.count)|\(lines.first?.text ?? "")|\(lines.last?.text ?? "")|\(lines.last?.start ?? 0)"
+        let trScaleBucket = translations.isEmpty ? 0 : Int((translationScale * 100).rounded())
+        let trWeightRaw = translations.isEmpty ? -1 : translationWeight.rawValue
+        let key = "\(Int(bucketWidth))|\(scaleBucket)|\(bgScaleBucket)|\(weight.rawValue)|\(trScaleBucket)|\(trWeightRaw)|\(translations.count)|\(lines.count)|\(lines.first?.text ?? "")|\(lines.last?.text ?? "")|\(lines.last?.start ?? 0)"
         if let hit = cacheEntries[key] { return hit }
-        let built = LyricsLayout(lines: lines, width: bucketWidth, fontScale: fontScale, bgScale: bgScale, weight: weight)
+        let built = LyricsLayout(
+            lines: lines,
+            width: bucketWidth,
+            fontScale: fontScale,
+            bgScale: bgScale,
+            weight: weight,
+            translations: translations,
+            translationScale: translationScale,
+            translationWeight: translationWeight
+        )
         if cacheOrder.count >= 20, let oldest = cacheOrder.first {
             cacheOrder.removeFirst()
             cacheEntries.removeValue(forKey: oldest)
@@ -818,16 +896,29 @@ public final class LyricsLayout {
         return result
     }
 
-    private init(lines: [LyricLine], width: CGFloat, fontScale: CGFloat = 1.0, bgScale: CGFloat = 0.70, weight: LyricFontWeightOption = .semibold) {
+    private init(
+        lines: [LyricLine],
+        width: CGFloat,
+        fontScale: CGFloat = 1.0,
+        bgScale: CGFloat = 0.65,
+        weight: LyricFontWeightOption = .bold,
+        translations: [Int: String] = [:],
+        translationScale: CGFloat = 0.65,
+        translationWeight: LyricFontWeightOption = .medium
+    ) {
         self.width = width
         let resolvedFontSize = (Self.fontSize * fontScale).rounded(.toNearestOrAwayFromZero)
         let resolvedBgFontSize = max(9, (resolvedFontSize * bgScale).rounded(.toNearestOrAwayFromZero))
+        let resolvedTrFontSize = max(9, (resolvedFontSize * translationScale).rounded(.toNearestOrAwayFromZero))
         let resolvedMainFont = NSFont.systemFont(ofSize: resolvedFontSize, weight: weight.nsFontWeight)
         let resolvedBgFont = NSFont.systemFont(ofSize: resolvedBgFontSize, weight: weight.bgNSFontWeight)
+        let resolvedTrFont = NSFont.systemFont(ofSize: resolvedTrFontSize, weight: translationWeight.nsFontWeight)
         self.fontSize = resolvedFontSize
         self.bgFontSize = resolvedBgFontSize
+        self.translationFontSize = resolvedTrFontSize
         self.nsFont = resolvedMainFont
         self.bgNSFont = resolvedBgFont
+        self.translationNSFont = resolvedTrFont
 
         let fullWidth = max(60, width - 2 * Self.horizontalPadding)
         self.contentWidth = fullWidth
@@ -837,18 +928,23 @@ public final class LyricsLayout {
 
         let mainAttrs: [NSAttributedString.Key: Any] = [.font: resolvedMainFont, .kern: Self.tracking]
         let bgAttrs: [NSAttributedString.Key: Any] = [.font: resolvedBgFont, .kern: Self.bgTracking]
+        let trAttrs: [NSAttributedString.Key: Any] = [.font: resolvedTrFont, .kern: Self.translationTracking]
         let mainSpace = (" " as NSString).size(withAttributes: mainAttrs).width
         let bgSpace = (" " as NSString).size(withAttributes: bgAttrs).width
+        let trSpace = (" " as NSString).size(withAttributes: trAttrs).width
         let mainRowHeight = ceil(resolvedMainFont.ascender - resolvedMainFont.descender + resolvedMainFont.leading)
         let bgRowHeight = ceil(resolvedBgFont.ascender - resolvedBgFont.descender + resolvedBgFont.leading)
+        let trRowHeight = ceil(resolvedTrFont.ascender - resolvedTrFont.descender + resolvedTrFont.leading)
         let mainStyle = Self.makeStyle(font: resolvedMainFont, tracking: Self.tracking, rowGap: Self.rowGap, space: mainSpace, rowHeight: mainRowHeight)
         let bgStyle = Self.makeStyle(font: resolvedBgFont, tracking: Self.bgTracking, rowGap: Self.bgRowGap, space: bgSpace, rowHeight: bgRowHeight)
+        let trStyle = Self.makeStyle(font: resolvedTrFont, tracking: Self.translationTracking, rowGap: Self.translationRowGap, space: trSpace, rowHeight: trRowHeight)
 
         var placed: [PlacedLine] = []
         placed.reserveCapacity(lines.count)
         var cursorY = Self.topPadding
 
         for line in lines {
+            let trText = translations[line.id]?.trimmingCharacters(in: .whitespacesAndNewlines)
             if line.isBackgroundOnly {
                 let bgWords = line.background?.words ?? line.words
                 let bgText = line.background?.text ?? line.text
@@ -861,17 +957,33 @@ public final class LyricsLayout {
                     fullWidth: fullWidth,
                     style: bgStyle
                 )
+                var trBlock: PlacedBlock?
+                var totalH = bgBlock.height
+                if let trText, !trText.isEmpty {
+                    let block = Self.layoutBlock(
+                        text: trText,
+                        words: [],
+                        originY: bgBlock.height + Self.translationTopGap,
+                        alignment: line.alignment,
+                        wrapWidth: wrapWidth,
+                        fullWidth: fullWidth,
+                        style: trStyle
+                    )
+                    trBlock = block
+                    totalH = block.originY + block.height
+                }
                 placed.append(PlacedLine(
                     id: line.id,
                     originY: cursorY,
-                    height: bgBlock.height,
-                    midY: cursorY + bgBlock.height / 2,
+                    height: totalH,
+                    midY: cursorY + totalH / 2,
                     alignment: line.alignment,
                     isBackgroundOnly: true,
                     main: nil,
+                    translation: trBlock,
                     background: bgBlock
                 ))
-                cursorY += bgBlock.height + Self.lineGap
+                cursorY += totalH + Self.lineGap
             } else {
                 let mainBlock = Self.layoutBlock(
                     text: line.text,
@@ -882,13 +994,27 @@ public final class LyricsLayout {
                     fullWidth: fullWidth,
                     style: mainStyle
                 )
-                var bgBlock: PlacedBlock?
+                var trBlock: PlacedBlock?
                 var totalH = mainBlock.height
+                if let trText, !trText.isEmpty {
+                    let block = Self.layoutBlock(
+                        text: trText,
+                        words: [],
+                        originY: totalH + Self.translationTopGap,
+                        alignment: line.alignment,
+                        wrapWidth: wrapWidth,
+                        fullWidth: fullWidth,
+                        style: trStyle
+                    )
+                    trBlock = block
+                    totalH = block.originY + block.height
+                }
+                var bgBlock: PlacedBlock?
                 if let bg = line.background, !bg.text.isEmpty {
                     let block = Self.layoutBlock(
                         text: bg.text,
                         words: bg.words,
-                        originY: mainBlock.height + Self.bgTopGap,
+                        originY: totalH + Self.bgTopGap,
                         alignment: line.alignment,
                         wrapWidth: wrapWidth,
                         fullWidth: fullWidth,
@@ -905,6 +1031,7 @@ public final class LyricsLayout {
                     alignment: line.alignment,
                     isBackgroundOnly: false,
                     main: mainBlock,
+                    translation: trBlock,
                     background: bgBlock
                 ))
                 cursorY += totalH + Self.lineGap
@@ -912,22 +1039,49 @@ public final class LyricsLayout {
         }
 
         self.lines = placed
+        self.backingStarts = lines.map(\.backingVocalStart)
         self.totalHeight = max(Self.topPadding, cursorY - Self.lineGap + Self.bottomPadding)
     }
 
-    /// Returns the index range of lines that intersect `[minY, maxY]` in content coordinates (O(log N) binary search).
+    func backingVocalLayout(through time: Double?) -> BackingVocalLayout {
+        if let backingProjection, backingProjection.through == time { return backingProjection.layout }
+        var offsets: [CGFloat] = [0]
+        offsets.reserveCapacity(lines.count + 1)
+        var removed: CGFloat = 0
+        for (index, line) in lines.enumerated() {
+            if let start = backingStarts[index], start.isFinite, time.map({ start > $0 }) ?? true {
+                if line.main != nil, let bg = line.background {
+                    // Collapse ONLY the backing vocal slot so translations remain visible and unaffected.
+                    removed += Self.bgTopGap + bg.height
+                } else if line.isBackgroundOnly {
+                    removed += line.height + Self.lineGap
+                }
+            }
+            offsets.append(removed)
+        }
+        let projection = BackingVocalLayout(removedBefore: offsets)
+        backingProjection = (time, projection)
+        return projection
+    }
+
+    /// Returns the index range of lines that intersect `[minY, maxY]` in content coordinates.
     public func visibleRange(minY: CGFloat, maxY: CGFloat) -> Range<Int> {
+        visibleRange(minY: minY, maxY: maxY, backing: BackingVocalLayout())
+    }
+
+    func visibleRange(minY: CGFloat, maxY: CGFloat, backing: BackingVocalLayout) -> Range<Int> {
         guard !lines.isEmpty else { return 0..<0 }
         var lo = 0, hi = lines.count
         while lo < hi {
             let mid = (lo + hi) / 2
-            if lines[mid].originY + lines[mid].height < minY { lo = mid + 1 } else { hi = mid }
+            let bottom = lines[mid].originY - backing.shift(before: mid) + max(0, lines[mid].height - backing.hiddenHeight(at: mid))
+            if bottom < minY { lo = mid + 1 } else { hi = mid }
         }
         let start = lo
         lo = start; hi = lines.count
         while lo < hi {
             let mid = (lo + hi) / 2
-            if lines[mid].originY <= maxY { lo = mid + 1 } else { hi = mid }
+            if lines[mid].originY - backing.shift(before: mid) <= maxY { lo = mid + 1 } else { hi = mid }
         }
         return start..<lo
     }
@@ -1737,6 +1891,7 @@ private final class TTMLParser: NSObject, XMLParserDelegate {
         let agent: String?
         let isBackgroundOnly: Bool
         let background: BackgroundVocal?
+        let embeddedTranslations: [String: String]
     }
 
     private var rawLines: [RawLine] = []
@@ -1747,6 +1902,9 @@ private final class TTMLParser: NSObject, XMLParserDelegate {
     private var inP = false
     private var skipDepth = 0
     private var bgDepth = 0
+    private var trDepth = 0
+    private var trIsBg = false
+    private var trLang = ""
     private var inMainSpan = false
     private var inBgSpan = false
 
@@ -1757,6 +1915,8 @@ private final class TTMLParser: NSObject, XMLParserDelegate {
     private var mainSpans: [LyricSpan] = []
     private var bgBuffer = ""
     private var bgSpans: [LyricSpan] = []
+    private var trMainBuffers: [String: String] = [:]
+    private var trBgBuffers: [String: String] = [:]
     private var bgContainerBegin: Double?
     private var bgContainerEnd: Double?
 
@@ -1826,7 +1986,8 @@ private final class TTMLParser: NSObject, XMLParserDelegate {
                         spans: last.spans,
                         alignment: .leading,
                         isBackgroundOnly: last.isBackgroundOnly,
-                        background: bg
+                        background: bg,
+                        embeddedTranslations: last.embeddedTranslations.isEmpty ? item.embeddedTranslations : last.embeddedTranslations
                     )
                 }
                 continue
@@ -1839,7 +2000,8 @@ private final class TTMLParser: NSObject, XMLParserDelegate {
                 spans: item.spans,
                 alignment: alignment,
                 isBackgroundOnly: item.isBackgroundOnly,
-                background: item.background
+                background: item.background,
+                embeddedTranslations: item.embeddedTranslations
             ))
         }
         return deduped
@@ -1863,6 +2025,9 @@ private final class TTMLParser: NSObject, XMLParserDelegate {
                 inP = true
                 skipDepth = 0
                 bgDepth = 0
+                trDepth = 0
+                trIsBg = false
+                trLang = ""
                 inMainSpan = false
                 inBgSpan = false
                 currentBegin = begin
@@ -1872,6 +2037,8 @@ private final class TTMLParser: NSObject, XMLParserDelegate {
                 mainSpans = []
                 bgBuffer = ""
                 bgSpans = []
+                trMainBuffers = [:]
+                trBgBuffers = [:]
                 bgContainerBegin = nil
                 bgContainerEnd = nil
             }
@@ -1882,9 +2049,30 @@ private final class TTMLParser: NSObject, XMLParserDelegate {
             skipDepth += 1
             return
         }
+        if trDepth > 0 {
+            trDepth += 1
+            return
+        }
         let role = attributes["ttm:role"] ?? attributes["role"] ?? ""
-        if role == "x-translation" || role == "x-roman" {
+        if role == "x-roman" {
             skipDepth = 1
+            return
+        }
+        if role == "x-translation" {
+            trDepth = 1
+            trIsBg = (bgDepth > 0)
+            trLang = (attributes["xml:lang"] ?? attributes["lang"] ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            if trIsBg {
+                if let existing = trBgBuffers[trLang], !existing.isEmpty, existing.last?.isWhitespace == false {
+                    trBgBuffers[trLang] = existing + " "
+                }
+            } else {
+                if let existing = trMainBuffers[trLang], !existing.isEmpty, existing.last?.isWhitespace == false {
+                    trMainBuffers[trLang] = existing + " "
+                }
+            }
             return
         }
         if role == "x-bg" {
@@ -1918,6 +2106,14 @@ private final class TTMLParser: NSObject, XMLParserDelegate {
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
         guard inP, skipDepth == 0 else { return }
+        if trDepth > 0 {
+            if trIsBg {
+                trBgBuffers[trLang, default: ""].append(string)
+            } else {
+                trMainBuffers[trLang, default: ""].append(string)
+            }
+            return
+        }
         if bgDepth > 0 {
             bgBuffer.append(string)
             if inBgSpan {
@@ -1943,6 +2139,8 @@ private final class TTMLParser: NSObject, XMLParserDelegate {
             inP = false
             skipDepth = 0
             bgDepth = 0
+            trDepth = 0
+            trIsBg = false
             inMainSpan = false
             inBgSpan = false
 
@@ -1965,6 +2163,23 @@ private final class TTMLParser: NSObject, XMLParserDelegate {
                 start: currentBegin,
                 end: currentEnd
             )
+            var mergedTranslations: [String: String] = [:]
+            let allLangs = Set(trMainBuffers.keys).union(trBgBuffers.keys)
+            for lang in allLangs {
+                let m = (trMainBuffers[lang] ?? "").split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                let bRaw = (trBgBuffers[lang] ?? "").split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                let b = stripBackgroundBrackets(text: bRaw, spans: []).0
+                if split.isBackgroundOnly {
+                    let combined = !b.isEmpty ? b : m
+                    if !combined.isEmpty { mergedTranslations[lang] = combined }
+                } else if !m.isEmpty && !b.isEmpty {
+                    mergedTranslations[lang] = "\(m) (\(b))"
+                } else if !m.isEmpty {
+                    mergedTranslations[lang] = m
+                } else if !b.isEmpty {
+                    mergedTranslations[lang] = "(\(b))"
+                }
+            }
             if !split.mainText.isEmpty {
                 rawLines.append(RawLine(
                     start: split.isBackgroundOnly ? (split.background?.start ?? currentBegin) : currentBegin,
@@ -1973,16 +2188,22 @@ private final class TTMLParser: NSObject, XMLParserDelegate {
                     spans: split.mainSpans,
                     agent: currentAgent,
                     isBackgroundOnly: split.isBackgroundOnly,
-                    background: split.background
+                    background: split.background,
+                    embeddedTranslations: mergedTranslations
                 ))
             }
             mainBuffer = ""; mainSpans = []
             bgBuffer = ""; bgSpans = []
+            trMainBuffers = [:]; trBgBuffers = [:]
             return
         }
         guard inP else { return }
         if skipDepth > 0 {
             skipDepth -= 1
+            return
+        }
+        if trDepth > 0 {
+            trDepth -= 1
             return
         }
         if bgDepth > 0 {
